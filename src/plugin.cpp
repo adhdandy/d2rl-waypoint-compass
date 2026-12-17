@@ -1,0 +1,831 @@
+#include <D2RLPlugin/api.h>
+#include <Windows.h>
+#include "compass_overlay.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cfloat>
+#include <string_view>
+
+namespace {
+using namespace D2RL;
+
+constexpr uintptr_t ClientGameGlobalRva = 0x2A9E020;
+constexpr uintptr_t GetUnitRoomRva = 0x34B440;
+constexpr uintptr_t GetServerUnitRva = 0x48FE80;
+constexpr uintptr_t GetRoomListRva = 0x2EFDE0;
+constexpr uintptr_t GetRoomFirstUnitRva = 0x2EFD90;
+constexpr uintptr_t GetNextUnitRva = 0x34B4A0;
+constexpr uintptr_t UnitTypeRva = 0x34B9D0;
+constexpr uintptr_t ClassGetterRva = 0x349860;
+constexpr uintptr_t ClassTailRva = 0x349865;
+constexpr uintptr_t VersionGetterRva = 0x34A0E0;
+constexpr uintptr_t ObjectLookupRva = 0x38FD00;
+constexpr uintptr_t AimStateRva = 0x144640;
+constexpr uintptr_t ReadAimRva = 0x1446C0;
+constexpr uintptr_t RendererRva = 0x7E65A0;
+constexpr uintptr_t PickWitnessRva = 0x7E7CE0;
+
+constexpr std::array<uint8_t, 32> GetUnitRoomExpected{
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0xD9, 0x48, 0x85, 0xC9, 0x75, 0x13, 0x88, 0x4C,
+    0x24, 0x30, 0x48, 0x8D, 0x4C, 0x24, 0x30, 0xE8,
+    0x54, 0xA7, 0xFF, 0xFF, 0x84, 0xC0, 0x74, 0x01,
+};
+constexpr std::array<uint8_t, 32> GetServerUnitExpected{
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
+    0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x41,
+    0x8B, 0xD8, 0x8B, 0xF2, 0x48, 0x8B, 0xF9, 0x48,
+    0x85, 0xC9, 0x75, 0x13, 0x88, 0x4C, 0x24, 0x38,
+};
+constexpr std::array<uint8_t, 13> GetRoomListExpected{
+    0x8B, 0x41, 0x40, 0x41, 0x89, 0x00, 0x48, 0x8B,
+    0x01, 0x48, 0x89, 0x02, 0xC3,
+};
+constexpr std::array<uint8_t, 8> GetRoomFirstUnitExpected{
+    0x48, 0x8B, 0x81, 0xA8, 0x00, 0x00, 0x00, 0xC3,
+};
+constexpr std::array<uint8_t, 32> GetNextUnitExpected{
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0xD9, 0x48, 0x85, 0xC9, 0x75, 0x20, 0x88, 0x4C,
+    0x24, 0x30, 0x48, 0x8D, 0x4C, 0x24, 0x30, 0xE8,
+    0xB4, 0x9E, 0xFF, 0xFF, 0x84, 0xC0, 0x74, 0x01,
+};
+constexpr std::array<uint8_t, 32> UnitTypeExpected{
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9, 0x75,
+    0x1D, 0x88, 0x4C, 0x24, 0x30, 0x48, 0x8D, 0x4C,
+    0x24, 0x30, 0xE8, 0x39, 0x9E, 0xFF, 0xFF, 0x84,
+    0xC0, 0x74, 0x01, 0xCC, 0xB8, 0x06, 0x00, 0x00,
+};
+constexpr std::array<uint8_t, 27> ClassTailExpected{
+    0x85, 0xC9, 0x75, 0x1D, 0x88, 0x4C, 0x24, 0x30,
+    0x48, 0x8D, 0x4C, 0x24, 0x30, 0xE8, 0x49, 0xCB,
+    0xFF, 0xFF, 0x84, 0xC0, 0x74, 0x01, 0xCC, 0xB8,
+    0xFF, 0xFF, 0xFF,
+};
+constexpr std::array<uint8_t, 32> VersionExpected{
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9, 0x75,
+    0x1A, 0x88, 0x4C, 0x24, 0x30, 0x48, 0x8D, 0x4C,
+    0x24, 0x30, 0xE8, 0x49, 0xC7, 0xFF, 0xFF, 0x84,
+    0xC0, 0x74, 0x01, 0xCC, 0x32, 0xC0, 0x48, 0x83,
+};
+constexpr std::array<uint8_t, 32> ObjectsExpected{
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
+    0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x8B,
+    0xDA, 0xE8, 0x7A, 0x0D, 0xF7, 0xFF, 0x48, 0x8B,
+    0xF0, 0x8B, 0xFB, 0x48, 0x3B, 0x98, 0x30, 0x15,
+};
+constexpr std::array<uint8_t, 32> AimStateExpected{
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x65, 0x48,
+    0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x8B,
+    0x0D, 0x73, 0xFE, 0x46, 0x03, 0xBA, 0x6C, 0x12,
+    0x00, 0x00, 0x48, 0x8B, 0x0C, 0xC8, 0x8B, 0x04,
+};
+constexpr std::array<uint8_t, 32> ReadAimExpected{
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40,
+    0x4C, 0x8B, 0xF1, 0x33, 0xFF, 0x48, 0x8B, 0xCA,
+    0x89, 0x7C, 0x24, 0x78, 0x89, 0x7C, 0x24, 0x30,
+};
+constexpr std::array<uint8_t, 32> RendererExpected{
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x65, 0x48,
+    0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x8B,
+    0x0D, 0x13, 0xDF, 0xDC, 0x02, 0xBA, 0x6C, 0x12,
+    0x00, 0x00, 0x48, 0x8B, 0x0C, 0xC8, 0x8B, 0x04,
+};
+constexpr std::array<uint8_t, 32> PickWitnessExpected{
+    0x40, 0x53, 0x57, 0x48, 0x81, 0xEC, 0x98, 0x00,
+    0x00, 0x00, 0x48, 0x8B, 0x05, 0xD7, 0x35, 0x1E,
+    0x02, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x84, 0x24,
+    0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x81, 0x28,
+};
+using GetUnitRoomFn = void*(__fastcall*)(void*);
+using GetServerUnitFn = void*(__fastcall*)(void*, uint32_t, uint32_t);
+using GetRoomListFn = void(__fastcall*)(void*, void***, uint32_t*);
+using UnitFn = void*(__fastcall*)(void*);
+using UnitTypeFn = uint32_t(__fastcall*)(void*);
+using GetClassFn = uint32_t(__fastcall*)(void*, const char*, uint32_t);
+using GetVersionFn = uint8_t(__fastcall*)(void*);
+using ObjectLookupFn = const uint8_t*(__fastcall*)(uint8_t, uint32_t);
+using AimStateFn = void*(__fastcall*)();
+using ReadAimFn = void(__fastcall*)(void*, void*, float*, float*);
+using RendererFn = void*(__fastcall*)();
+using PickWitnessFn = bool(__fastcall*)(void*, float*, float*, uint64_t);
+
+const PluginContext* g_ctx{};
+const OverlayService* g_overlay{};
+const ThreadService* g_threads{};
+const LifecycleService* g_lifecycle{};
+uint8_t* g_base{};
+Overlay::CallbackHandle g_frameHandle{};
+std::array<Lifecycle::ListenerHandle, 4> g_lifeHandles{};
+
+GetUnitRoomFn g_getUnitRoom{};
+GetServerUnitFn g_getServerUnit{};
+GetRoomListFn g_getRoomList{};
+UnitFn g_getRoomFirstUnit{};
+UnitFn g_getNextUnit{};
+UnitTypeFn g_unitType{};
+GetClassFn g_getClass{};
+GetVersionFn g_getVersion{};
+ObjectLookupFn g_lookupObject{};
+AimStateFn g_getAimState{};
+ReadAimFn g_readAim{};
+RendererFn g_getRenderer{};
+PickWitnessFn g_pickWitness{};
+
+std::atomic<bool> g_ready{};
+std::atomic<bool> g_inSession{};
+std::atomic<bool> g_queued{};
+std::atomic<uint32_t> g_playerId{UINT32_MAX};
+std::atomic<int32_t> g_levelId{-1};
+std::atomic<uint64_t> g_levelEpoch{1};
+std::atomic<uint64_t> g_lastQueueMs{};
+
+struct TargetState {
+    bool hasTarget{};
+    float playerX{};
+    float playerY{};
+    float targetX{};
+    float targetY{};
+    uint64_t tick{};
+    uint64_t epoch{};
+};
+SRWLOCK g_stateLock = SRWLOCK_INIT;
+TargetState g_published{};
+
+struct WorldPoint {
+    float x{};
+    float y{};
+};
+
+bool FinitePoint(float x, float y) noexcept {
+    return std::isfinite(x) && std::isfinite(y);
+}
+
+bool ValidWorldPoint(const WorldPoint& p) noexcept {
+    return std::isfinite(p.x) && std::isfinite(p.y) && p.x >= 1.0f && p.x < 65535.0f && p.y >= 1.0f && p.y < 65535.0f;
+}
+
+constexpr uint32_t MaxLevelRooms = 1024;
+constexpr uint32_t MaxLevelPresets = 16384;
+constexpr uint32_t MaxLevelWaypoints = 16;
+constexpr int SubtilesPerTile = 5;
+
+struct LevelScan {
+    uint32_t rooms{};
+    uint32_t presets{};
+    uint32_t waypointCount{};
+    WorldPoint waypoints[MaxLevelWaypoints]{};
+};
+
+struct ActiveWaypointCache {
+    uint64_t epoch{};
+    bool valid{};
+    float x{};
+    float y{};
+};
+ActiveWaypointCache g_activeWaypoint{};
+
+bool SamePoint(const WorldPoint& a, const WorldPoint& b) noexcept {
+    return std::fabs(a.x - b.x) < 0.5f && std::fabs(a.y - b.y) < 0.5f;
+}
+
+void AddWaypoint(LevelScan& scan, int x, int y) noexcept {
+    const WorldPoint point{static_cast<float>(x), static_cast<float>(y)};
+    for (uint32_t i = 0; i < scan.waypointCount; ++i) {
+        if (SamePoint(scan.waypoints[i], point)) return;
+    }
+    if (scan.waypointCount < MaxLevelWaypoints) scan.waypoints[scan.waypointCount++] = point;
+}
+
+bool ValidTileRect(int x, int y, int width, int height) noexcept {
+    constexpr int MaxTile = 65535 / SubtilesPerTile;
+    return x >= 0 && y >= 0 && width > 0 && height > 0 && width <= MaxTile && height <= MaxTile
+        && x <= MaxTile - width && y <= MaxTile - height;
+}
+
+bool ScanLevelPresets(void* activeRoom, uint8_t dataFlag, LevelScan& out) noexcept {
+    out = {};
+    uintptr_t visitedRooms[MaxLevelRooms]{};
+    __try {
+        const uintptr_t roomEx = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const uint8_t*>(activeRoom) + 0x18);
+        if (!roomEx) return false;
+        const uintptr_t level = *reinterpret_cast<const uintptr_t*>(roomEx + 0x90);
+        if (!level) return false;
+        uintptr_t current = *reinterpret_cast<const uintptr_t*>(level + 0x10);
+        while (current) {
+            if (out.rooms >= MaxLevelRooms) return false;
+            for (uint32_t i = 0; i < out.rooms; ++i) {
+                if (visitedRooms[i] == current) return false;
+            }
+            visitedRooms[out.rooms++] = current;
+            if (*reinterpret_cast<const uintptr_t*>(current + 0x90) != level) return false;
+            const int rx = *reinterpret_cast<const int32_t*>(current + 0x60);
+            const int ry = *reinterpret_cast<const int32_t*>(current + 0x64);
+            const int rw = *reinterpret_cast<const int32_t*>(current + 0x68);
+            const int rh = *reinterpret_cast<const int32_t*>(current + 0x6C);
+            if (!ValidTileRect(rx, ry, rw, rh)) return false;
+            uintptr_t preset = *reinterpret_cast<const uintptr_t*>(current + 0x98);
+            while (preset) {
+                if (out.presets >= MaxLevelPresets) return false;
+                ++out.presets;
+                const uint32_t type = *reinterpret_cast<const uint32_t*>(preset + 0x20);
+                const uint32_t row = *reinterpret_cast<const uint32_t*>(preset + 0x04);
+                const int px = *reinterpret_cast<const int32_t*>(preset + 0x08);
+                const int py = *reinterpret_cast<const int32_t*>(preset + 0x24);
+                if (type == 2 && px >= 0 && py >= 0 && px < rw * SubtilesPerTile && py < rh * SubtilesPerTile) {
+                    const uint8_t* record = g_lookupObject(dataFlag, row);
+                    if (record && (record[0x127] & 0x40) != 0) {
+                        AddWaypoint(out, rx * SubtilesPerTile + px, ry * SubtilesPerTile + py);
+                    }
+                }
+                const uintptr_t next = *reinterpret_cast<const uintptr_t*>(preset + 0x10);
+                if (!next) break;
+                if (next == preset) return false;
+                preset = next;
+            }
+            current = *reinterpret_cast<const uintptr_t*>(current + 0x48);
+        }
+        return out.rooms != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool NearestPoint(const WorldPoint* points, uint32_t count, float px, float py, float& outX, float& outY, float& outDistanceSq) noexcept {
+    bool found = false;
+    outDistanceSq = FLT_MAX;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!FinitePoint(points[i].x, points[i].y)) continue;
+        const float dx = points[i].x - px;
+        const float dy = points[i].y - py;
+        const float distanceSq = dx * dx + dy * dy;
+        if (distanceSq < outDistanceSq) {
+            outDistanceSq = distanceSq;
+            outX = points[i].x;
+            outY = points[i].y;
+            found = true;
+        }
+    }
+    return found;
+}
+
+void OfferActivePoint(float playerX, float playerY, float x, float y, float& bestDistanceSq, float& outX, float& outY, bool& found) noexcept {
+    const float dx = x - playerX;
+    const float dy = y - playerY;
+    const float distanceSq = dx * dx + dy * dy;
+    if (distanceSq < bestDistanceSq) {
+        bestDistanceSq = distanceSq;
+        outX = x;
+        outY = y;
+        found = true;
+    }
+}
+
+constexpr char DefaultConfig[] = R"toml(# Waypoint Compass position in the game client.
+# anchor: "top_left", "top_right", "bottom_left" or "bottom_right".
+# offset_x / offset_y: pixels inward from anchored edges (minimum 8). Restart D2R after editing.
+[waypoint-compass]
+anchor = "bottom_right"
+offset_x = 9
+offset_y = 9
+)toml";
+
+constexpr int DefaultOffset = 9;
+
+struct CompassConfig {
+    CompassOverlay::Anchor anchor{CompassOverlay::Anchor::BottomRight};
+    int offsetX{DefaultOffset};
+    int offsetY{DefaultOffset};
+};
+
+std::string_view Trim(std::string_view text) noexcept {
+    const size_t first = text.find_first_not_of(" \t\r");
+    if (first == std::string_view::npos) return {};
+    return text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+}
+
+bool ParseConfigInt(std::string_view text, int& out) noexcept {
+    text = Trim(text);
+    if (text.empty()) return false;
+    int value{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size()) return false;
+    out = value;
+    return true;
+}
+
+bool ParseAnchor(std::string_view text, CompassOverlay::Anchor& out) noexcept {
+    text = Trim(text);
+    if (text.size() < 2 || (text.front() != '"' && text.front() != '\'') || text.back() != text.front()) return false;
+    const std::string_view value = text.substr(1, text.size() - 2);
+    if (value == "top_left") out = CompassOverlay::Anchor::TopLeft;
+    else if (value == "top_right") out = CompassOverlay::Anchor::TopRight;
+    else if (value == "bottom_left") out = CompassOverlay::Anchor::BottomLeft;
+    else if (value == "bottom_right") out = CompassOverlay::Anchor::BottomRight;
+    else return false;
+    return true;
+}
+
+bool ReadCompassConfig(const PluginContext* context, CompassConfig& out) noexcept {
+    out = {};
+    char buffer[4096]{};
+    uint32_t required{};
+    if (!context->ReadConfig(buffer, sizeof(buffer), &required) || required > sizeof(buffer)) return false;
+    const size_t length = strnlen_s(buffer, sizeof(buffer));
+    if (length >= sizeof(buffer)) return false;
+    std::string_view remaining(buffer, length);
+    bool inSection = false;
+    bool seenAnchor = false;
+    bool seenOffsetX = false;
+    bool seenOffsetY = false;
+    bool valid = true;
+    while (!remaining.empty()) {
+        const size_t lineEnd = remaining.find('\n');
+        std::string_view line = Trim(remaining.substr(0, lineEnd));
+        remaining = lineEnd == std::string_view::npos ? std::string_view{} : remaining.substr(lineEnd + 1);
+        if (const size_t hash = line.find('#'); hash != std::string_view::npos) line = Trim(line.substr(0, hash));
+        if (line.empty()) continue;
+        if (line.front() == '[') {
+            inSection = line == "[waypoint-compass]";
+            continue;
+        }
+        if (!inSection) continue;
+        const size_t equals = line.find('=');
+        if (equals == std::string_view::npos) {
+            valid = false;
+            continue;
+        }
+        const std::string_view key = Trim(line.substr(0, equals));
+        const std::string_view value = Trim(line.substr(equals + 1));
+        if (key == "anchor") {
+            CompassOverlay::Anchor parsed{};
+            if (seenAnchor || !ParseAnchor(value, parsed)) valid = false;
+            else {
+                seenAnchor = true;
+                out.anchor = parsed;
+            }
+        } else if (key == "offset_x") {
+            int parsed{};
+            if (seenOffsetX || !ParseConfigInt(value, parsed)) valid = false;
+            else {
+                seenOffsetX = true;
+                out.offsetX = parsed;
+            }
+        } else if (key == "offset_y") {
+            int parsed{};
+            if (seenOffsetY || !ParseConfigInt(value, parsed)) valid = false;
+            else {
+                seenOffsetY = true;
+                out.offsetY = parsed;
+            }
+        }
+    }
+    return valid;
+}
+
+void ClearPublished() noexcept {
+    AcquireSRWLockExclusive(&g_stateLock);
+    g_published = {};
+    ReleaseSRWLockExclusive(&g_stateLock);
+}
+
+bool Admit(const PluginContext* ctx) noexcept {
+    if (!ctx || !ctx->exeBase) return false;
+    bool ok = true;
+    ok = ctx->CheckExpectedBytes(GetUnitRoomRva, GetUnitRoomExpected.data(), static_cast<uint32_t>(GetUnitRoomExpected.size())) && ok;
+    ok = ctx->CheckExpectedBytes(GetServerUnitRva, GetServerUnitExpected.data(), static_cast<uint32_t>(GetServerUnitExpected.size())) && ok;
+    ok = ctx->CheckExpectedBytes(GetRoomListRva, GetRoomListExpected.data(), static_cast<uint32_t>(GetRoomListExpected.size())) && ok;
+    ok = ctx->CheckExpectedBytes(GetRoomFirstUnitRva, GetRoomFirstUnitExpected.data(), static_cast<uint32_t>(GetRoomFirstUnitExpected.size())) && ok;
+    ok = ctx->CheckExpectedBytes(GetNextUnitRva, GetNextUnitExpected.data(), static_cast<uint32_t>(GetNextUnitExpected.size())) && ok;
+    ok = ctx->CheckExpectedBytes(UnitTypeRva, UnitTypeExpected.data(), static_cast<uint32_t>(UnitTypeExpected.size())) && ok;
+    ok = ctx->CheckExpectedBytes(ClassTailRva, ClassTailExpected.data(), static_cast<uint32_t>(ClassTailExpected.size())) && ok;
+    ok = ctx->CheckExpectedBytes(VersionGetterRva, VersionExpected.data(), static_cast<uint32_t>(VersionExpected.size())) && ok;
+    ok = ctx->CheckExpectedBytes(ObjectLookupRva, ObjectsExpected.data(), static_cast<uint32_t>(ObjectsExpected.size())) && ok;
+    ok = ctx->CheckExpectedBytes(AimStateRva, AimStateExpected.data(), static_cast<uint32_t>(AimStateExpected.size())) && ok;
+    ok = ctx->CheckExpectedBytes(ReadAimRva, ReadAimExpected.data(), static_cast<uint32_t>(ReadAimExpected.size())) && ok;
+    ok = ctx->CheckExpectedBytes(RendererRva, RendererExpected.data(), static_cast<uint32_t>(RendererExpected.size())) && ok;
+    ok = ctx->CheckExpectedBytes(PickWitnessRva, PickWitnessExpected.data(), static_cast<uint32_t>(PickWitnessExpected.size())) && ok;
+    return ok;
+}
+
+template <class Fn>
+Fn At(uintptr_t rva) noexcept {
+    return reinterpret_cast<Fn>(g_base + rva);
+}
+
+void Resolve() noexcept {
+    g_getUnitRoom = At<GetUnitRoomFn>(GetUnitRoomRva);
+    g_getServerUnit = At<GetServerUnitFn>(GetServerUnitRva);
+    g_getRoomList = At<GetRoomListFn>(GetRoomListRva);
+    g_getRoomFirstUnit = At<UnitFn>(GetRoomFirstUnitRva);
+    g_getNextUnit = At<UnitFn>(GetNextUnitRva);
+    g_unitType = At<UnitTypeFn>(UnitTypeRva);
+    g_getClass = At<GetClassFn>(ClassGetterRva);
+    g_getVersion = At<GetVersionFn>(VersionGetterRva);
+    g_lookupObject = At<ObjectLookupFn>(ObjectLookupRva);
+    g_getAimState = At<AimStateFn>(AimStateRva);
+    g_readAim = At<ReadAimFn>(ReadAimRva);
+    g_getRenderer = At<RendererFn>(RendererRva);
+    g_pickWitness = At<PickWitnessFn>(PickWitnessRva);
+}
+
+struct ScanResult {
+    bool ok{};
+    bool hasTarget{};
+    bool presetScanOk{};
+    float playerX{};
+    float playerY{};
+    float targetX{};
+    float targetY{};
+    uint32_t rooms{};
+    uint32_t levelRooms{};
+    uint32_t presets{};
+    uint32_t units{};
+    uint32_t objects{};
+    uint32_t waypoints{};
+    uint64_t epoch{};
+};
+
+ScanResult ScanZone(uint32_t playerId, uint64_t epoch) noexcept {
+    ScanResult result{};
+    result.epoch = epoch;
+    __try {
+        auto* game = *reinterpret_cast<void**>(g_base + ClientGameGlobalRva);
+        if (!game || playerId == UINT32_MAX || !g_getServerUnit || !g_getUnitRoom) return result;
+        void* player = g_getServerUnit(game, 0, playerId);
+        if (!player || g_unitType(player) != 0) return result;
+        void* aimState = g_getAimState();
+        if (!aimState) return result;
+        float playerPos[2]{};
+        float facing[2]{};
+        g_readAim(aimState, player, playerPos, facing);
+        if (!FinitePoint(playerPos[0], playerPos[1])) return result;
+        result.playerX = playerPos[0];
+        result.playerY = playerPos[1];
+        void* room = g_getUnitRoom(player);
+        if (!room) return result;
+
+        if (g_activeWaypoint.epoch != epoch) g_activeWaypoint = {};
+        g_activeWaypoint.epoch = epoch;
+
+        LevelScan levelScan{};
+        const uint8_t dataFlag = g_getVersion(player);
+        const bool levelOk = ScanLevelPresets(room, dataFlag, levelScan);
+        result.presetScanOk = levelOk;
+        result.levelRooms = levelScan.rooms;
+        result.presets = levelScan.presets;
+
+        void** rooms{};
+        uint32_t roomCount{};
+        g_getRoomList(room, &rooms, &roomCount);
+        if (!rooms || !roomCount || roomCount > 4096) return result;
+        result.rooms = roomCount;
+        float bestWaypointDistanceSq = FLT_MAX;
+        float activeWaypointX{};
+        float activeWaypointY{};
+        bool hasActiveWaypoint = false;
+        uint32_t visited = 0;
+        for (uint32_t i = 0; i < roomCount; ++i) {
+            void* levelRoom = rooms[i];
+            if (!levelRoom) continue;
+            for (void* unit = g_getRoomFirstUnit(levelRoom); unit; unit = g_getNextUnit(unit)) {
+                if (++visited > 262144) break;
+                if (g_unitType(unit) != 2) continue;
+                ++result.objects;
+                const uint32_t classId = g_getClass(unit, "Waypoint Compass", 0);
+                const uint8_t* record = g_lookupObject(g_getVersion(unit), classId);
+                if (!record || (record[0x127] & 0x40) == 0) continue;
+                auto* path = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<uint8_t*>(unit) + 0x38);
+                if (!path) continue;
+                const float x = static_cast<float>(*reinterpret_cast<const uint32_t*>(path + 0x10));
+                const float y = static_cast<float>(*reinterpret_cast<const uint32_t*>(path + 0x14));
+                if (!FinitePoint(x, y)) continue;
+                OfferActivePoint(playerPos[0], playerPos[1], x, y, bestWaypointDistanceSq, activeWaypointX, activeWaypointY, hasActiveWaypoint);
+            }
+        }
+        result.units = visited;
+        if (hasActiveWaypoint) {
+            g_activeWaypoint.valid = true;
+            g_activeWaypoint.x = activeWaypointX;
+            g_activeWaypoint.y = activeWaypointY;
+        }
+
+        bool hasWaypoint = false;
+        float waypointX{};
+        float waypointY{};
+        float waypointDistanceSq = FLT_MAX;
+        uint32_t waypointCount = 0;
+        if (levelOk) {
+            waypointCount = levelScan.waypointCount;
+            hasWaypoint = NearestPoint(levelScan.waypoints, levelScan.waypointCount, playerPos[0], playerPos[1],
+                waypointX, waypointY, waypointDistanceSq);
+        }
+        if (!hasWaypoint) {
+            if (hasActiveWaypoint) {
+                hasWaypoint = true;
+                waypointX = activeWaypointX;
+                waypointY = activeWaypointY;
+                waypointCount = 1;
+            } else if (g_activeWaypoint.valid) {
+                hasWaypoint = true;
+                waypointX = g_activeWaypoint.x;
+                waypointY = g_activeWaypoint.y;
+                waypointCount = 1;
+            }
+        }
+
+        if (hasWaypoint) {
+            result.hasTarget = true;
+            result.targetX = waypointX;
+            result.targetY = waypointY;
+            result.waypoints = waypointCount ? waypointCount : 1u;
+        }
+        result.ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        result = {};
+        result.epoch = epoch;
+    }
+    return result;
+}
+
+void Publish(const TargetState& state) noexcept {
+    AcquireSRWLockExclusive(&g_stateLock);
+    g_published = state;
+    ReleaseSRWLockExclusive(&g_stateLock);
+}
+
+void __cdecl GameTick(const PluginContext*, void*) noexcept {
+    g_queued.store(false, std::memory_order_release);
+    if (!g_ready.load(std::memory_order_acquire) || !g_inSession.load(std::memory_order_acquire)) return;
+    const uint32_t playerId = g_playerId.load(std::memory_order_acquire);
+    const uint64_t epoch = g_levelEpoch.load(std::memory_order_acquire);
+    const int32_t level = g_levelId.load(std::memory_order_acquire);
+    const ScanResult result = ScanZone(playerId, epoch);
+    TargetState state{};
+    state.hasTarget = result.hasTarget;
+    state.playerX = result.playerX;
+    state.playerY = result.playerY;
+    state.targetX = result.targetX;
+    state.targetY = result.targetY;
+    state.tick = GetTickCount64();
+    state.epoch = result.epoch;
+    Publish(state);
+    static thread_local uint64_t loggedEpoch = 0;
+    static thread_local uint32_t loggedWaypoints = UINT32_MAX;
+    if (result.ok && (result.epoch != loggedEpoch || result.waypoints != loggedWaypoints)) {
+        loggedEpoch = result.epoch;
+        loggedWaypoints = result.waypoints;
+        const float dx = result.targetX - result.playerX;
+        const float dy = result.targetY - result.playerY;
+        char message[512]{};
+        std::snprintf(message, sizeof(message),
+            "Waypoint Compass: level=%d rooms=%u levelRooms=%u presets=%u presetScan=%u units=%u objects=%u waypoints=%u player=(%.1f,%.1f) target=(%.1f,%.1f) distance=%.1f",
+            static_cast<int>(level), result.rooms, result.levelRooms, result.presets, result.presetScanOk ? 1u : 0u,
+            result.units, result.objects, result.waypoints, result.playerX, result.playerY, result.targetX, result.targetY,
+            result.hasTarget ? std::sqrt(dx * dx + dy * dy) : -1.0f);
+        if (g_ctx) g_ctx->LogInfo(message);
+    }
+}
+
+void __cdecl OnSessionEvent(const PluginContext*, const Lifecycle::GameplayEvent* event, void*) noexcept {
+    if (!event || !Lifecycle::HasGameplayEventField(event, Lifecycle::GameplayEventRequiredSize)) return;
+    g_queued.store(false, std::memory_order_release);
+    switch (event->kind) {
+    case Lifecycle::GameplayEventKind::LocalPlayerReady:
+        if (event->playerId != UINT32_MAX) g_playerId.store(event->playerId, std::memory_order_release);
+        g_levelEpoch.fetch_add(1, std::memory_order_acq_rel);
+        ClearPublished();
+        g_inSession.store(true, std::memory_order_release);
+        break;
+    case Lifecycle::GameplayEventKind::LevelChanged:
+        g_levelId.store(event->currentValue, std::memory_order_release);
+        g_levelEpoch.fetch_add(1, std::memory_order_acq_rel);
+        ClearPublished();
+        break;
+    case Lifecycle::GameplayEventKind::GameJoined:
+        ClearPublished();
+        break;
+    case Lifecycle::GameplayEventKind::GameLeft:
+        g_inSession.store(false, std::memory_order_release);
+        g_playerId.store(UINT32_MAX, std::memory_order_release);
+        g_levelId.store(-1, std::memory_order_release);
+        g_levelEpoch.fetch_add(1, std::memory_order_acq_rel);
+        ClearPublished();
+        CompassOverlay::SetState(false, false, 0.0f, 0.0f, 0.0f, 0.0f);
+        break;
+    default:
+        break;
+    }
+}
+
+struct Basis {
+    WorldPoint origin{};
+    WorldPoint xAxis{};
+    WorldPoint yAxis{};
+    float step{};
+};
+
+bool ProbeBasis(float width, float height, Basis& basis) noexcept {
+    basis = {};
+    if (width < 640.0f || height < 360.0f || !g_getRenderer || !g_pickWitness) return false;
+    const float step = std::min(width, height) * 0.15f;
+    const float centerX = width * 0.5f;
+    const float centerY = height * 0.5f;
+    const float screens[4][2] = {
+        {centerX, centerY},
+        {centerX + step, centerY},
+        {centerX, centerY + step},
+        {centerX + step, centerY + step},
+    };
+    WorldPoint points[4]{};
+    __try {
+        void* renderer = g_getRenderer();
+        if (!renderer) return false;
+        for (int i = 0; i < 4; ++i) {
+            uint64_t packed{};
+            std::memcpy(&packed, screens[i], sizeof(packed));
+            if (!g_pickWitness(renderer, &points[i].x, &points[i].y, packed)) return false;
+            if (!ValidWorldPoint(points[i])) return false;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    const float predictedX = points[1].x + points[2].x - points[0].x;
+    const float predictedY = points[1].y + points[2].y - points[0].y;
+    const float errorX = predictedX - points[3].x;
+    const float errorY = predictedY - points[3].y;
+    const float worldStepX = points[1].x - points[0].x;
+    const float worldStepY = points[1].y - points[0].y;
+    const float worldStep2 = worldStepX * worldStepX + worldStepY * worldStepY;
+    if (errorX * errorX + errorY * errorY > 0.25f) return false;
+    if (worldStep2 < 1.0f || worldStep2 > 2500.0f) return false;
+    basis.origin = points[0];
+    basis.xAxis = {points[1].x - points[0].x, points[1].y - points[0].y};
+    basis.yAxis = {points[2].x - points[0].x, points[2].y - points[0].y};
+    basis.step = step;
+    return true;
+}
+
+bool ProjectOnScreen(const Basis& basis, float worldX, float worldY, float screenWidth, float screenHeight, float& outX, float& outY) noexcept {
+    const float determinant = basis.xAxis.x * basis.yAxis.y - basis.xAxis.y * basis.yAxis.x;
+    if (!std::isfinite(determinant) || std::fabs(determinant) < 0.01f) return false;
+    const float dx = worldX - basis.origin.x;
+    const float dy = worldY - basis.origin.y;
+    outX = screenWidth * 0.5f + basis.step * (dx * basis.yAxis.y - dy * basis.yAxis.x) / determinant;
+    outY = screenHeight * 0.5f + basis.step * (basis.xAxis.x * dy - basis.xAxis.y * dx) / determinant;
+    return FinitePoint(outX, outY);
+}
+
+void __cdecl Frame(const PluginContext*, const Overlay::Frame* frame, void*) noexcept {
+    if (!frame || frame->structSize < Overlay::FrameRequiredSize || !g_overlay) return;
+    if (!g_ready.load(std::memory_order_acquire) || !g_inSession.load(std::memory_order_acquire)) return;
+    const uint64_t now = GetTickCount64();
+    if (now - g_lastQueueMs.load(std::memory_order_relaxed) >= 40 && !g_queued.exchange(true, std::memory_order_acq_rel)) {
+        g_lastQueueMs.store(now, std::memory_order_relaxed);
+        if (g_threads->runOnGameThread(g_ctx, GameTick, nullptr) != Threads::Result::Success) {
+            g_queued.store(false, std::memory_order_release);
+        }
+    }
+    TargetState state{};
+    AcquireSRWLockShared(&g_stateLock);
+    state = g_published;
+    ReleaseSRWLockShared(&g_stateLock);
+    const float width = frame->screenWidth;
+    const float height = frame->screenHeight;
+    if (!FinitePoint(width, height) || width < 320.0f || height < 240.0f) return;
+    const bool fresh = state.hasTarget && state.epoch == g_levelEpoch.load(std::memory_order_acquire) && now - state.tick <= 1000;
+    float dirX = 0.0f;
+    float dirY = 0.0f;
+    bool active = false;
+    if (fresh) {
+        Basis basis{};
+        float playerScreenX{}, playerScreenY{}, targetScreenX{}, targetScreenY{};
+        if (ProbeBasis(width, height, basis) &&
+            ProjectOnScreen(basis, state.playerX, state.playerY, width, height, playerScreenX, playerScreenY) &&
+            ProjectOnScreen(basis, state.targetX, state.targetY, width, height, targetScreenX, targetScreenY)) {
+            dirX = targetScreenX - playerScreenX;
+            dirY = targetScreenY - playerScreenY;
+        } else {
+            const float dx = state.targetX - state.playerX;
+            const float dy = state.targetY - state.playerY;
+            dirX = dx - dy;
+            dirY = (dx + dy) * 0.5f;
+        }
+        const float length = std::sqrt(dirX * dirX + dirY * dirY);
+        if (std::isfinite(length) && length > 0.01f) {
+            dirX /= length;
+            dirY /= length;
+            active = true;
+        }
+    }
+    CompassOverlay::SetState(true, active, dirX, dirY, width, height);
+}
+
+void Stop() noexcept {
+    g_ready.store(false, std::memory_order_release);
+    g_inSession.store(false, std::memory_order_release);
+    CompassOverlay::Stop();
+    if (g_ctx && g_overlay && g_frameHandle) {
+        (void)g_overlay->unregisterFrameCallback(g_ctx, g_frameHandle);
+    }
+    g_frameHandle = 0;
+    if (g_ctx && g_lifecycle) {
+        for (auto handle : g_lifeHandles) {
+            if (handle) (void)g_lifecycle->unregisterGameplayEventListener(g_ctx, handle);
+        }
+    }
+    g_lifeHandles = {};
+    ClearPublished();
+    g_overlay = nullptr;
+    g_threads = nullptr;
+    g_lifecycle = nullptr;
+    g_base = nullptr;
+    g_ctx = nullptr;
+}
+} // namespace
+
+D2RL_PLUGIN_EXPORT auto D2RLoaderGetPluginInfo() noexcept -> const PluginInfo* {
+    static constexpr PluginInfo info{
+        .infoSize = PluginInfoSize,
+        .abiVersion = D2RL_PLUGIN_ABI_VERSION,
+        .id = "waypoint-compass",
+        .name = "Waypoint Compass",
+        .version = "0.5.0",
+        .author = "adhdandy",
+        .description = "Compass pointing to the waypoint in the current zone.",
+        .flags = PluginFlags::Client | PluginFlags::NativeHooks,
+    };
+    return &info;
+}
+
+D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const PluginContext* context) noexcept -> bool {
+    if (!context || !context->GetApi()) return false;
+    g_ctx = context;
+    if (!Admit(context)) {
+        context->LogWarn("Waypoint Compass: native byte guards do not match this D2R build; plugin remains inert.");
+        g_ctx = nullptr;
+        return true;
+    }
+    if (context->QueryService(&g_overlay) != ServiceQueryResult::Success ||
+        !HasOverlayServiceField(g_overlay, OverlayServiceRequiredSize) ||
+        context->QueryService(&g_threads) != ServiceQueryResult::Success ||
+        !HasThreadServiceField(g_threads, ThreadServiceRequiredSize) ||
+        context->QueryService(&g_lifecycle) != ServiceQueryResult::Success ||
+        !HasLifecycleServiceField(g_lifecycle, LifecycleServiceRequiredSize)) {
+        context->LogWarn("Waypoint Compass: required D2RLoader services unavailable; plugin remains inert.");
+        Stop();
+        return true;
+    }
+    g_base = reinterpret_cast<uint8_t*>(context->exeBase);
+    Resolve();
+    const Lifecycle::GameplayEventKind kinds[4] = {
+        Lifecycle::GameplayEventKind::GameJoined,
+        Lifecycle::GameplayEventKind::LocalPlayerReady,
+        Lifecycle::GameplayEventKind::LevelChanged,
+        Lifecycle::GameplayEventKind::GameLeft,
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        const Lifecycle::GameplayEventListener listener{sizeof(listener), 0, kinds[i], 0, OnSessionEvent, nullptr};
+        if (g_lifecycle->registerGameplayEventListener(context, &listener, &g_lifeHandles[i]) != Lifecycle::Result::Success) {
+            context->LogWarn("Waypoint Compass: failed to register session listener; plugin remains inert.");
+            Stop();
+            return true;
+        }
+    }
+    const Overlay::CallbackRegistration callback{sizeof(callback), 0, Overlay::Phase::AfterGameUi, 0, Frame, nullptr};
+    if (g_overlay->registerFrameCallback(context, &callback, &g_frameHandle) != Overlay::Result::Success) {
+        context->LogWarn("Waypoint Compass: failed to register overlay callback; plugin remains inert.");
+        Stop();
+        return true;
+    }
+    const bool configEnsured = context->EnsureConfig(DefaultConfig);
+    CompassConfig config{};
+    const bool configRead = ReadCompassConfig(context, config);
+    if (!configRead) {
+        context->LogWarn(configEnsured
+            ? "Waypoint Compass: invalid waypoint-compass.toml entry; defaults used for invalid values."
+            : "Waypoint Compass: could not read waypoint-compass.toml; default position used.");
+    }
+    HMODULE self{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&D2RLoaderGetPluginInfo), &self) ||
+        !CompassOverlay::Start(self, config.anchor, config.offsetX, config.offsetY)) {
+        context->LogWarn("Waypoint Compass: overlay window unavailable; plugin remains inert.");
+        Stop();
+        return true;
+    }
+    g_ready.store(true, std::memory_order_release);
+    context->LogInfo("Waypoint Compass 0.5.0 loaded; watching current zone waypoint.");
+    return true;
+}
+
+D2RL_PLUGIN_EXPORT void D2RLoaderUnloadPlugin() noexcept {
+    Stop();
+}

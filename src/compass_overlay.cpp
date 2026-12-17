@@ -24,6 +24,7 @@ constexpr int MinSafetyMargin = 8;
 Anchor g_anchor{Anchor::BottomRight};
 int g_offsetX{9};
 int g_offsetY{9};
+CanShowFn g_canShow{};
 
 struct SharedState {
     bool inSession{};
@@ -201,7 +202,7 @@ void UpdateWindow(HWND window, Surface& surface, Gdiplus::Bitmap* image, bool& s
     bool show = false;
     float clientWidth{};
     float clientHeight{};
-    if (state.inSession && foreground && IsWindowVisible(foreground) && !IsIconic(foreground) && IsGameWindow(foreground)) {
+    if (state.inSession && (!g_canShow || g_canShow()) && foreground && IsWindowVisible(foreground) && !IsIconic(foreground) && IsGameWindow(foreground)) {
         GetClientRect(foreground, &client);
         clientWidth = static_cast<float>(client.right - client.left);
         clientHeight = static_cast<float>(client.bottom - client.top);
@@ -312,12 +313,13 @@ void Worker() noexcept {
 }
 } // namespace
 
-bool Start(HMODULE module, Anchor anchor, int offsetX, int offsetY) noexcept {
+bool Start(HMODULE module, Anchor anchor, int offsetX, int offsetY, CanShowFn canShow) noexcept {
     if (g_running.load(std::memory_order_acquire)) return true;
     g_module = module;
     g_anchor = anchor;
     g_offsetX = offsetX;
     g_offsetY = offsetY;
+    g_canShow = canShow;
     Gdiplus::GdiplusStartupInput input{};
     if (Gdiplus::GdiplusStartup(&g_gdiplusToken, &input, nullptr) != Gdiplus::Ok) {
         g_module = nullptr;

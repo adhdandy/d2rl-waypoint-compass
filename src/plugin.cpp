@@ -121,6 +121,7 @@ const PluginContext* g_ctx{};
 const OverlayService* g_overlay{};
 const ThreadService* g_threads{};
 const LifecycleService* g_lifecycle{};
+const WidgetService* g_widgets{};
 uint8_t* g_base{};
 Overlay::CallbackHandle g_frameHandle{};
 std::array<Lifecycle::ListenerHandle, 4> g_lifeHandles{};
@@ -141,6 +142,11 @@ PickWitnessFn g_pickWitness{};
 
 std::atomic<bool> g_ready{};
 std::atomic<bool> g_inSession{};
+std::atomic<bool> g_gameplayVisible{};
+std::atomic<bool> g_forceHidden{};
+std::atomic<uint32_t> g_panelCodes{};
+std::atomic<bool> g_panelProbeQueued{};
+std::atomic<uint64_t> g_lastPanelProbeMs{};
 std::atomic<bool> g_queued{};
 std::atomic<uint32_t> g_playerId{UINT32_MAX};
 std::atomic<int32_t> g_levelId{-1};
@@ -183,14 +189,6 @@ struct LevelScan {
     uint32_t waypointCount{};
     WorldPoint waypoints[MaxLevelWaypoints]{};
 };
-
-struct ActiveWaypointCache {
-    uint64_t epoch{};
-    bool valid{};
-    float x{};
-    float y{};
-};
-ActiveWaypointCache g_activeWaypoint{};
 
 bool SamePoint(const WorldPoint& a, const WorldPoint& b) noexcept {
     return std::fabs(a.x - b.x) < 0.5f && std::fabs(a.y - b.y) < 0.5f;
@@ -390,6 +388,153 @@ bool ReadCompassConfig(const PluginContext* context, CompassConfig& out) noexcep
     return valid;
 }
 
+struct PanelTarget {
+    const char* name;
+    int parent;
+};
+constexpr size_t PanelCount = 7;
+constexpr size_t PanelHud = 0;
+constexpr size_t PanelHudHd = 1;
+constexpr size_t PanelMovie = 2;
+constexpr size_t PanelMovieAlt = 3;
+constexpr size_t PanelLoad = 4;
+constexpr size_t PanelMoviePlayer = 5;
+constexpr size_t PanelMovieWidget = 6;
+constexpr PanelTarget PanelTargets[PanelCount] = {
+    {"HUDPanel", -1},
+    {"HUDPanelHD", -1},
+    {"InGameMoviePlayerPanel", -1},
+    {"MoviePlayerPanel", -1},
+    {"LoadPanel", -1},
+    {"MoviePlayer", static_cast<int>(PanelMovie)},
+    {"MoviePlayerWidget", static_cast<int>(PanelMovie)},
+};
+constexpr uint64_t PanelProbeIntervalMs = 40;
+constexpr bool DiagnosticLogging = false;
+
+struct PanelObservation {
+    Widgets::WidgetHandle handle{};
+    bool found{};
+    bool visible{};
+};
+PanelObservation g_panels[PanelCount]{};
+bool g_panelLogInitialized{};
+bool g_panelLogGameplay{};
+bool g_panelLogForced{};
+bool g_panelLogSession{};
+std::array<uint8_t, PanelCount> g_panelLogStates{};
+
+uint8_t ObservePanel(size_t index) noexcept {
+    PanelObservation& panel = g_panels[index];
+    if (!panel.handle) {
+        Widgets::WidgetHandle handle{};
+        const PanelTarget& target = PanelTargets[index];
+        bool found = false;
+        if (target.parent < 0) {
+            found = g_widgets->findPanel(g_ctx, target.name, &handle) == Widgets::Result::Success;
+        } else if (g_panels[target.parent].handle) {
+            found = g_widgets->findWidget(g_ctx, g_panels[target.parent].handle, target.name, &handle) == Widgets::Result::Success;
+        }
+        if (found && handle) {
+            panel.handle = handle;
+            panel.found = true;
+        }
+    }
+    bool visible = false;
+    if (panel.handle) {
+        Widgets::State state{};
+        if (g_widgets->getWidgetState(g_ctx, panel.handle, &state) == Widgets::Result::Success) {
+            panel.found = true;
+            visible = state.visible;
+        }
+    }
+    panel.visible = visible;
+    return !panel.found ? 0 : (visible ? 2 : 1);
+}
+
+const char* PanelStateText(uint8_t state) noexcept {
+    return state == 2 ? "visible" : (state == 1 ? "hidden" : "missing");
+}
+
+void __cdecl PollPanelGate(const PluginContext*, void*) noexcept {
+    g_panelProbeQueued.store(false, std::memory_order_release);
+    if (!g_ready.load(std::memory_order_acquire) || !g_widgets) return;
+    std::array<uint8_t, PanelCount> states{};
+    for (size_t i = 0; i < PanelCount; ++i) states[i] = ObservePanel(i);
+    if (!g_ready.load(std::memory_order_acquire)) return;
+    uint32_t packed = 0;
+    for (size_t i = 0; i < PanelCount; ++i) packed |= static_cast<uint32_t>(states[i]) << (i * 2);
+    g_panelCodes.store(packed, std::memory_order_release);
+    const bool forced = g_forceHidden.load(std::memory_order_acquire);
+    const bool hudVisible = states[PanelHud] == 2 || states[PanelHudHd] == 2;
+    const bool gameplay = hudVisible && !forced;
+    g_gameplayVisible.store(gameplay, std::memory_order_release);
+    if constexpr (DiagnosticLogging) {
+        const bool session = g_inSession.load(std::memory_order_acquire);
+        if (g_panelLogInitialized && gameplay == g_panelLogGameplay && forced == g_panelLogForced && session == g_panelLogSession && states == g_panelLogStates) return;
+        g_panelLogInitialized = true;
+        g_panelLogGameplay = gameplay;
+        g_panelLogForced = forced;
+        g_panelLogSession = session;
+        g_panelLogStates = states;
+        char message[640]{};
+        std::snprintf(message, sizeof(message),
+            "Waypoint Compass: panel gate session=%d gameplay=%d forced=%d HUDPanel=%s HUDPanelHD=%s InGameMoviePlayerPanel=%s MoviePlayerPanel=%s LoadPanel=%s MoviePlayer=%s MoviePlayerWidget=%s",
+            session ? 1 : 0, gameplay ? 1 : 0, forced ? 1 : 0, PanelStateText(states[PanelHud]), PanelStateText(states[PanelHudHd]),
+            PanelStateText(states[PanelMovie]), PanelStateText(states[PanelMovieAlt]), PanelStateText(states[PanelLoad]),
+            PanelStateText(states[PanelMoviePlayer]), PanelStateText(states[PanelMovieWidget]));
+        if (g_ctx) g_ctx->LogInfo(message);
+    }
+}
+
+void RequestPanelProbe() noexcept {
+    if (!g_ready.load(std::memory_order_acquire) || !g_threads || !g_ctx) return;
+    const uint64_t now = GetTickCount64();
+    if (now - g_lastPanelProbeMs.load(std::memory_order_relaxed) < PanelProbeIntervalMs) return;
+    if (g_panelProbeQueued.exchange(true, std::memory_order_acq_rel)) return;
+    g_lastPanelProbeMs.store(now, std::memory_order_relaxed);
+    if (g_threads->runOnUiThread(g_ctx, PollPanelGate, nullptr) != Threads::Result::Success) {
+        g_panelProbeQueued.store(false, std::memory_order_release);
+    }
+}
+
+bool GameplayVisible() noexcept {
+    RequestPanelProbe();
+    return g_gameplayVisible.load(std::memory_order_acquire);
+}
+
+ConsoleCommandResult __cdecl OnCompassCommand(D2R::Game::Client*, const ConsoleCommandContext* command, void*) noexcept {
+    const std::string_view args = command && command->args ? Trim(command->args) : std::string_view{};
+    const PluginContext* plugin = command && command->plugin ? command->plugin : g_ctx;
+    if (args == "hide") {
+        g_forceHidden.store(true, std::memory_order_release);
+        g_lastPanelProbeMs.store(0, std::memory_order_relaxed);
+        if (plugin) plugin->WriteConsoleMessage("Waypoint Compass: test override active, compass forced hidden. Use 'wpcompass show' to restore.", ConsoleMessageKind::Output);
+        return ConsoleCommandResult::Handled;
+    }
+    if (args == "show") {
+        g_forceHidden.store(false, std::memory_order_release);
+        g_lastPanelProbeMs.store(0, std::memory_order_relaxed);
+        if (plugin) plugin->WriteConsoleMessage("Waypoint Compass: test override cleared.", ConsoleMessageKind::Output);
+        return ConsoleCommandResult::Handled;
+    }
+    if (args == "status") {
+        const uint32_t codes = g_panelCodes.load(std::memory_order_acquire);
+        auto code = [codes](size_t index) noexcept { return static_cast<uint8_t>((codes >> (index * 2)) & 3u); };
+        char message[640]{};
+        std::snprintf(message, sizeof(message),
+            "Waypoint Compass: session=%d gameplay=%d forced=%d HUDPanel=%s HUDPanelHD=%s InGameMoviePlayerPanel=%s MoviePlayerPanel=%s LoadPanel=%s MoviePlayer=%s MoviePlayerWidget=%s",
+            g_inSession.load(std::memory_order_acquire) ? 1 : 0, g_gameplayVisible.load(std::memory_order_acquire) ? 1 : 0,
+            g_forceHidden.load(std::memory_order_acquire) ? 1 : 0, PanelStateText(code(PanelHud)), PanelStateText(code(PanelHudHd)),
+            PanelStateText(code(PanelMovie)), PanelStateText(code(PanelMovieAlt)), PanelStateText(code(PanelLoad)),
+            PanelStateText(code(PanelMoviePlayer)), PanelStateText(code(PanelMovieWidget)));
+        if (plugin) plugin->WriteConsoleMessage(message, ConsoleMessageKind::Output);
+        return ConsoleCommandResult::Handled;
+    }
+    if (plugin) plugin->WriteConsoleMessage("Usage: wpcompass hide | show | status", ConsoleMessageKind::Output);
+    return ConsoleCommandResult::InvalidArguments;
+}
+
 void ClearPublished() noexcept {
     AcquireSRWLockExclusive(&g_stateLock);
     g_published = {};
@@ -472,9 +617,6 @@ ScanResult ScanZone(uint32_t playerId, uint64_t epoch) noexcept {
         void* room = g_getUnitRoom(player);
         if (!room) return result;
 
-        if (g_activeWaypoint.epoch != epoch) g_activeWaypoint = {};
-        g_activeWaypoint.epoch = epoch;
-
         LevelScan levelScan{};
         const uint8_t dataFlag = g_getVersion(player);
         const bool levelOk = ScanLevelPresets(room, dataFlag, levelScan);
@@ -511,11 +653,6 @@ ScanResult ScanZone(uint32_t playerId, uint64_t epoch) noexcept {
             }
         }
         result.units = visited;
-        if (hasActiveWaypoint) {
-            g_activeWaypoint.valid = true;
-            g_activeWaypoint.x = activeWaypointX;
-            g_activeWaypoint.y = activeWaypointY;
-        }
 
         bool hasWaypoint = false;
         float waypointX{};
@@ -527,18 +664,11 @@ ScanResult ScanZone(uint32_t playerId, uint64_t epoch) noexcept {
             hasWaypoint = NearestPoint(levelScan.waypoints, levelScan.waypointCount, playerPos[0], playerPos[1],
                 waypointX, waypointY, waypointDistanceSq);
         }
-        if (!hasWaypoint) {
-            if (hasActiveWaypoint) {
-                hasWaypoint = true;
-                waypointX = activeWaypointX;
-                waypointY = activeWaypointY;
-                waypointCount = 1;
-            } else if (g_activeWaypoint.valid) {
-                hasWaypoint = true;
-                waypointX = g_activeWaypoint.x;
-                waypointY = g_activeWaypoint.y;
-                waypointCount = 1;
-            }
+        if (!hasWaypoint && hasActiveWaypoint) {
+            hasWaypoint = true;
+            waypointX = activeWaypointX;
+            waypointY = activeWaypointY;
+            waypointCount = 1;
         }
 
         if (hasWaypoint) {
@@ -566,7 +696,6 @@ void __cdecl GameTick(const PluginContext*, void*) noexcept {
     if (!g_ready.load(std::memory_order_acquire) || !g_inSession.load(std::memory_order_acquire)) return;
     const uint32_t playerId = g_playerId.load(std::memory_order_acquire);
     const uint64_t epoch = g_levelEpoch.load(std::memory_order_acquire);
-    const int32_t level = g_levelId.load(std::memory_order_acquire);
     const ScanResult result = ScanZone(playerId, epoch);
     TargetState state{};
     state.hasTarget = result.hasTarget;
@@ -577,20 +706,23 @@ void __cdecl GameTick(const PluginContext*, void*) noexcept {
     state.tick = GetTickCount64();
     state.epoch = result.epoch;
     Publish(state);
-    static thread_local uint64_t loggedEpoch = 0;
-    static thread_local uint32_t loggedWaypoints = UINT32_MAX;
-    if (result.ok && (result.epoch != loggedEpoch || result.waypoints != loggedWaypoints)) {
-        loggedEpoch = result.epoch;
-        loggedWaypoints = result.waypoints;
-        const float dx = result.targetX - result.playerX;
-        const float dy = result.targetY - result.playerY;
-        char message[512]{};
-        std::snprintf(message, sizeof(message),
-            "Waypoint Compass: level=%d rooms=%u levelRooms=%u presets=%u presetScan=%u units=%u objects=%u waypoints=%u player=(%.1f,%.1f) target=(%.1f,%.1f) distance=%.1f",
-            static_cast<int>(level), result.rooms, result.levelRooms, result.presets, result.presetScanOk ? 1u : 0u,
-            result.units, result.objects, result.waypoints, result.playerX, result.playerY, result.targetX, result.targetY,
-            result.hasTarget ? std::sqrt(dx * dx + dy * dy) : -1.0f);
-        if (g_ctx) g_ctx->LogInfo(message);
+    if constexpr (DiagnosticLogging) {
+        const int32_t level = g_levelId.load(std::memory_order_acquire);
+        static thread_local uint64_t loggedEpoch = 0;
+        static thread_local uint32_t loggedWaypoints = UINT32_MAX;
+        if (result.ok && (result.epoch != loggedEpoch || result.waypoints != loggedWaypoints)) {
+            loggedEpoch = result.epoch;
+            loggedWaypoints = result.waypoints;
+            const float dx = result.targetX - result.playerX;
+            const float dy = result.targetY - result.playerY;
+            char message[512]{};
+            std::snprintf(message, sizeof(message),
+                "Waypoint Compass: level=%d rooms=%u levelRooms=%u presets=%u presetScan=%u units=%u objects=%u waypoints=%u player=(%.1f,%.1f) target=(%.1f,%.1f) distance=%.1f",
+                static_cast<int>(level), result.rooms, result.levelRooms, result.presets, result.presetScanOk ? 1u : 0u,
+                result.units, result.objects, result.waypoints, result.playerX, result.playerY, result.targetX, result.targetY,
+                result.hasTarget ? std::sqrt(dx * dx + dy * dy) : -1.0f);
+            if (g_ctx) g_ctx->LogInfo(message);
+        }
     }
 }
 
@@ -603,17 +735,21 @@ void __cdecl OnSessionEvent(const PluginContext*, const Lifecycle::GameplayEvent
         g_levelEpoch.fetch_add(1, std::memory_order_acq_rel);
         ClearPublished();
         g_inSession.store(true, std::memory_order_release);
+        g_gameplayVisible.store(false, std::memory_order_release);
         break;
     case Lifecycle::GameplayEventKind::LevelChanged:
         g_levelId.store(event->currentValue, std::memory_order_release);
         g_levelEpoch.fetch_add(1, std::memory_order_acq_rel);
+        g_gameplayVisible.store(false, std::memory_order_release);
         ClearPublished();
         break;
     case Lifecycle::GameplayEventKind::GameJoined:
+        g_gameplayVisible.store(false, std::memory_order_release);
         ClearPublished();
         break;
     case Lifecycle::GameplayEventKind::GameLeft:
         g_inSession.store(false, std::memory_order_release);
+        g_gameplayVisible.store(false, std::memory_order_release);
         g_playerId.store(UINT32_MAX, std::memory_order_release);
         g_levelId.store(-1, std::memory_order_release);
         g_levelEpoch.fetch_add(1, std::memory_order_acq_rel);
@@ -686,6 +822,10 @@ bool ProjectOnScreen(const Basis& basis, float worldX, float worldY, float scree
 void __cdecl Frame(const PluginContext*, const Overlay::Frame* frame, void*) noexcept {
     if (!frame || frame->structSize < Overlay::FrameRequiredSize || !g_overlay) return;
     if (!g_ready.load(std::memory_order_acquire) || !g_inSession.load(std::memory_order_acquire)) return;
+    if (!GameplayVisible()) {
+        CompassOverlay::SetState(false, false, 0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
     const uint64_t now = GetTickCount64();
     if (now - g_lastQueueMs.load(std::memory_order_relaxed) >= 40 && !g_queued.exchange(true, std::memory_order_acq_rel)) {
         g_lastQueueMs.store(now, std::memory_order_relaxed);
@@ -731,6 +871,9 @@ void __cdecl Frame(const PluginContext*, const Overlay::Frame* frame, void*) noe
 void Stop() noexcept {
     g_ready.store(false, std::memory_order_release);
     g_inSession.store(false, std::memory_order_release);
+    g_gameplayVisible.store(false, std::memory_order_release);
+    g_forceHidden.store(false, std::memory_order_release);
+    g_panelCodes.store(0, std::memory_order_release);
     CompassOverlay::Stop();
     if (g_ctx && g_overlay && g_frameHandle) {
         (void)g_overlay->unregisterFrameCallback(g_ctx, g_frameHandle);
@@ -746,6 +889,7 @@ void Stop() noexcept {
     g_overlay = nullptr;
     g_threads = nullptr;
     g_lifecycle = nullptr;
+    g_widgets = nullptr;
     g_base = nullptr;
     g_ctx = nullptr;
 }
@@ -757,7 +901,7 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderGetPluginInfo() noexcept -> const PluginInfo* {
         .abiVersion = D2RL_PLUGIN_ABI_VERSION,
         .id = "waypoint-compass",
         .name = "Waypoint Compass",
-        .version = "0.5.0",
+        .version = "0.6.4",
         .author = "adhdandy",
         .description = "Compass pointing to the waypoint in the current zone.",
         .flags = PluginFlags::Client | PluginFlags::NativeHooks,
@@ -778,13 +922,17 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const PluginContext* context) noexce
         context->QueryService(&g_threads) != ServiceQueryResult::Success ||
         !HasThreadServiceField(g_threads, ThreadServiceRequiredSize) ||
         context->QueryService(&g_lifecycle) != ServiceQueryResult::Success ||
-        !HasLifecycleServiceField(g_lifecycle, LifecycleServiceRequiredSize)) {
+        !HasLifecycleServiceField(g_lifecycle, LifecycleServiceRequiredSize) ||
+        context->QueryService(&g_widgets) != ServiceQueryResult::Success ||
+        !HasWidgetServiceField(g_widgets, WidgetServiceGetWidgetStateFieldEnd) ||
+        !g_widgets->findPanel || !g_widgets->findWidget || !g_widgets->getWidgetState) {
         context->LogWarn("Waypoint Compass: required D2RLoader services unavailable; plugin remains inert.");
         Stop();
         return true;
     }
     g_base = reinterpret_cast<uint8_t*>(context->exeBase);
     Resolve();
+    (void)context->RegisterConsoleCommand("wpcompass", &OnCompassCommand, "Temporary Waypoint Compass panel gate test.", nullptr);
     const Lifecycle::GameplayEventKind kinds[4] = {
         Lifecycle::GameplayEventKind::GameJoined,
         Lifecycle::GameplayEventKind::LocalPlayerReady,
@@ -816,13 +964,13 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const PluginContext* context) noexce
     HMODULE self{};
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             reinterpret_cast<LPCWSTR>(&D2RLoaderGetPluginInfo), &self) ||
-        !CompassOverlay::Start(self, config.anchor, config.offsetX, config.offsetY)) {
+        !CompassOverlay::Start(self, config.anchor, config.offsetX, config.offsetY, &GameplayVisible)) {
         context->LogWarn("Waypoint Compass: overlay window unavailable; plugin remains inert.");
         Stop();
         return true;
     }
     g_ready.store(true, std::memory_order_release);
-    context->LogInfo("Waypoint Compass 0.5.0 loaded; watching current zone waypoint.");
+    context->LogInfo("Waypoint Compass 0.6.4 loaded; watching current zone waypoint.");
     return true;
 }
 

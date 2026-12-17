@@ -177,6 +177,18 @@ struct TargetState {
 SRWLOCK g_stateLock = SRWLOCK_INIT;
 TargetState g_published{};
 
+struct FrameDirectionCache {
+    bool valid{};
+    uint64_t tick{};
+    uint64_t epoch{};
+    float width{};
+    float height{};
+    float dirX{};
+    float dirY{};
+    bool active{};
+};
+FrameDirectionCache g_frameDirection{};
+
 struct WorldPoint {
     float x{};
     float y{};
@@ -642,36 +654,6 @@ ScanResult ScanZone(uint32_t playerId, uint64_t epoch) noexcept {
         result.levelRooms = levelScan.rooms;
         result.presets = levelScan.presets;
 
-        void** rooms{};
-        uint32_t roomCount{};
-        g_getRoomList(room, &rooms, &roomCount);
-        if (!rooms || !roomCount || roomCount > 4096) return result;
-        result.rooms = roomCount;
-        float bestWaypointDistanceSq = FLT_MAX;
-        float activeWaypointX{};
-        float activeWaypointY{};
-        bool hasActiveWaypoint = false;
-        uint32_t visited = 0;
-        for (uint32_t i = 0; i < roomCount; ++i) {
-            void* levelRoom = rooms[i];
-            if (!levelRoom) continue;
-            for (void* unit = g_getRoomFirstUnit(levelRoom); unit; unit = g_getNextUnit(unit)) {
-                if (++visited > 262144) break;
-                if (g_unitType(unit) != 2) continue;
-                ++result.objects;
-                const uint32_t classId = g_getClass(unit, "Waypoint Compass", 0);
-                const uint8_t* record = g_lookupObject(g_getVersion(unit), classId);
-                if (!record || (record[0x127] & 0x40) == 0) continue;
-                auto* path = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<uint8_t*>(unit) + 0x38);
-                if (!path) continue;
-                const float x = static_cast<float>(*reinterpret_cast<const uint32_t*>(path + 0x10));
-                const float y = static_cast<float>(*reinterpret_cast<const uint32_t*>(path + 0x14));
-                if (!FinitePoint(x, y)) continue;
-                OfferActivePoint(playerPos[0], playerPos[1], x, y, bestWaypointDistanceSq, activeWaypointX, activeWaypointY, hasActiveWaypoint);
-            }
-        }
-        result.units = visited;
-
         bool hasWaypoint = false;
         float waypointX{};
         float waypointY{};
@@ -682,11 +664,43 @@ ScanResult ScanZone(uint32_t playerId, uint64_t epoch) noexcept {
             hasWaypoint = NearestPoint(levelScan.waypoints, levelScan.waypointCount, playerPos[0], playerPos[1],
                 waypointX, waypointY, waypointDistanceSq);
         }
-        if (!hasWaypoint && hasActiveWaypoint) {
-            hasWaypoint = true;
-            waypointX = activeWaypointX;
-            waypointY = activeWaypointY;
-            waypointCount = 1;
+
+        if (!hasWaypoint) {
+            void** rooms{};
+            uint32_t roomCount{};
+            g_getRoomList(room, &rooms, &roomCount);
+            if (!rooms || !roomCount || roomCount > 4096) return result;
+            result.rooms = roomCount;
+            float bestWaypointDistanceSq = FLT_MAX;
+            float activeWaypointX{};
+            float activeWaypointY{};
+            bool hasActiveWaypoint = false;
+            uint32_t visited = 0;
+            for (uint32_t i = 0; i < roomCount; ++i) {
+                void* levelRoom = rooms[i];
+                if (!levelRoom) continue;
+                for (void* unit = g_getRoomFirstUnit(levelRoom); unit; unit = g_getNextUnit(unit)) {
+                    if (++visited > 262144) break;
+                    if (g_unitType(unit) != 2) continue;
+                    ++result.objects;
+                    const uint32_t classId = g_getClass(unit, "Waypoint Compass", 0);
+                    const uint8_t* record = g_lookupObject(g_getVersion(unit), classId);
+                    if (!record || (record[0x127] & 0x40) == 0) continue;
+                    auto* path = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<uint8_t*>(unit) + 0x38);
+                    if (!path) continue;
+                    const float x = static_cast<float>(*reinterpret_cast<const uint32_t*>(path + 0x10));
+                    const float y = static_cast<float>(*reinterpret_cast<const uint32_t*>(path + 0x14));
+                    if (!FinitePoint(x, y)) continue;
+                    OfferActivePoint(playerPos[0], playerPos[1], x, y, bestWaypointDistanceSq, activeWaypointX, activeWaypointY, hasActiveWaypoint);
+                }
+            }
+            result.units = visited;
+            if (hasActiveWaypoint) {
+                hasWaypoint = true;
+                waypointX = activeWaypointX;
+                waypointY = activeWaypointY;
+                waypointCount = 1;
+            }
         }
 
         if (hasWaypoint) {
@@ -841,6 +855,7 @@ void __cdecl Frame(const PluginContext*, const Overlay::Frame* frame, void*) noe
     if (!frame || frame->structSize < Overlay::FrameRequiredSize || !g_overlay) return;
     if (!g_ready.load(std::memory_order_acquire) || !g_inSession.load(std::memory_order_acquire)) return;
     if (!GameplayVisible()) {
+        g_frameDirection.valid = false;
         CompassOverlay::SetState(false, false, 0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
@@ -863,25 +878,36 @@ void __cdecl Frame(const PluginContext*, const Overlay::Frame* frame, void*) noe
     float dirY = 0.0f;
     bool active = false;
     if (fresh) {
-        Basis basis{};
-        float playerScreenX{}, playerScreenY{}, targetScreenX{}, targetScreenY{};
-        if (ProbeBasis(width, height, basis) &&
-            ProjectOnScreen(basis, state.playerX, state.playerY, width, height, playerScreenX, playerScreenY) &&
-            ProjectOnScreen(basis, state.targetX, state.targetY, width, height, targetScreenX, targetScreenY)) {
-            dirX = targetScreenX - playerScreenX;
-            dirY = targetScreenY - playerScreenY;
+        const bool cached = g_frameDirection.valid && g_frameDirection.tick == state.tick && g_frameDirection.epoch == state.epoch
+            && g_frameDirection.width == width && g_frameDirection.height == height;
+        if (cached) {
+            dirX = g_frameDirection.dirX;
+            dirY = g_frameDirection.dirY;
+            active = g_frameDirection.active;
         } else {
-            const float dx = state.targetX - state.playerX;
-            const float dy = state.targetY - state.playerY;
-            dirX = dx - dy;
-            dirY = (dx + dy) * 0.5f;
+            Basis basis{};
+            float playerScreenX{}, playerScreenY{}, targetScreenX{}, targetScreenY{};
+            if (ProbeBasis(width, height, basis) &&
+                ProjectOnScreen(basis, state.playerX, state.playerY, width, height, playerScreenX, playerScreenY) &&
+                ProjectOnScreen(basis, state.targetX, state.targetY, width, height, targetScreenX, targetScreenY)) {
+                dirX = targetScreenX - playerScreenX;
+                dirY = targetScreenY - playerScreenY;
+            } else {
+                const float dx = state.targetX - state.playerX;
+                const float dy = state.targetY - state.playerY;
+                dirX = dx - dy;
+                dirY = (dx + dy) * 0.5f;
+            }
+            const float length = std::sqrt(dirX * dirX + dirY * dirY);
+            if (std::isfinite(length) && length > 0.01f) {
+                dirX /= length;
+                dirY /= length;
+                active = true;
+            }
+            g_frameDirection = {true, state.tick, state.epoch, width, height, dirX, dirY, active};
         }
-        const float length = std::sqrt(dirX * dirX + dirY * dirY);
-        if (std::isfinite(length) && length > 0.01f) {
-            dirX /= length;
-            dirY /= length;
-            active = true;
-        }
+    } else {
+        g_frameDirection.valid = false;
     }
     CompassOverlay::SetState(true, active, dirX, dirY, width, height);
 }
@@ -919,7 +945,7 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderGetPluginInfo() noexcept -> const PluginInfo* {
         .abiVersion = D2RL_PLUGIN_ABI_VERSION,
         .id = "waypoint-compass",
         .name = "Waypoint Compass",
-        .version = "0.6.5",
+        .version = "0.6.6",
         .author = "adhdandy",
         .description = "Compass pointing to the waypoint in the current zone.",
         .flags = PluginFlags::Client | PluginFlags::NativeHooks,
@@ -988,7 +1014,7 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const PluginContext* context) noexce
         return true;
     }
     g_ready.store(true, std::memory_order_release);
-    context->LogInfo("Waypoint Compass 0.6.5 loaded; watching current zone waypoint.");
+    context->LogInfo("Waypoint Compass 0.6.6 loaded; watching current zone waypoint.");
     return true;
 }
 

@@ -254,13 +254,8 @@ void UpdateWindow(HWND window, Surface& surface, Gdiplus::Bitmap* image, bool& s
             if (!shown) {
                 SetWindowPos(window, HWND_TOPMOST, x, y, box, box, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 shown = true;
-            } else {
-                SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             }
         }
-    }
-    if (shown) {
-        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
 

@@ -30,8 +30,6 @@ constexpr uintptr_t AimStateRva = 0x144640;
 constexpr uintptr_t ReadAimRva = 0x1446C0;
 constexpr uintptr_t RendererRva = 0x7E65A0;
 constexpr uintptr_t PickWitnessRva = 0x7E7CE0;
-constexpr uintptr_t IsLoadingScreenRva = 0x8D3D0;
-constexpr uintptr_t CutscenePlayingRva = 0x667E30;
 
 constexpr std::array<uint8_t, 32> GetUnitRoomExpected{
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
@@ -106,12 +104,6 @@ constexpr std::array<uint8_t, 32> PickWitnessExpected{
     0x02, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x84, 0x24,
     0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x81, 0x28,
 };
-constexpr std::array<uint8_t, 8> IsLoadingScreenExpected{
-    0x0F, 0xB6, 0x05, 0x0E, 0x60, 0x99, 0x02, 0xC3,
-};
-constexpr std::array<uint8_t, 8> CutscenePlayingExpected{
-    0x0F, 0xB6, 0x05, 0x71, 0xC7, 0xD9, 0x02, 0xC3,
-};
 using GetUnitRoomFn = void*(__fastcall*)(void*);
 using GetServerUnitFn = void*(__fastcall*)(void*, uint32_t, uint32_t);
 using GetRoomListFn = void(__fastcall*)(void*, void***, uint32_t*);
@@ -124,8 +116,6 @@ using AimStateFn = void*(__fastcall*)();
 using ReadAimFn = void(__fastcall*)(void*, void*, float*, float*);
 using RendererFn = void*(__fastcall*)();
 using PickWitnessFn = bool(__fastcall*)(void*, float*, float*, uint64_t);
-using IsLoadingScreenFn = bool(__fastcall*)() noexcept;
-using CutscenePlayingFn = bool(__fastcall*)() noexcept;
 
 const PluginContext* g_ctx{};
 const OverlayService* g_overlay{};
@@ -149,8 +139,6 @@ AimStateFn g_getAimState{};
 ReadAimFn g_readAim{};
 RendererFn g_getRenderer{};
 PickWitnessFn g_pickWitness{};
-IsLoadingScreenFn g_isLoadingScreen{};
-CutscenePlayingFn g_isCutscenePlaying{};
 
 std::atomic<bool> g_ready{};
 std::atomic<bool> g_inSession{};
@@ -491,7 +479,9 @@ void __cdecl PollPanelGate(const PluginContext*, void*) noexcept {
     g_panelCodes.store(packed, std::memory_order_release);
     const bool forced = g_forceHidden.load(std::memory_order_acquire);
     const bool hudVisible = states[PanelHud] == 2 || states[PanelHudHd] == 2;
-    const bool gameplay = hudVisible && !forced;
+    const bool blockingPanelVisible = states[PanelMovie] == 2 || states[PanelMovieAlt] == 2
+        || states[PanelLoad] == 2 || states[PanelMoviePlayer] == 2 || states[PanelMovieWidget] == 2;
+    const bool gameplay = hudVisible && !blockingPanelVisible && !forced;
     g_gameplayVisible.store(gameplay, std::memory_order_release);
     if constexpr (DiagnosticLogging) {
         const bool session = g_inSession.load(std::memory_order_acquire);
@@ -524,7 +514,6 @@ void RequestPanelProbe() noexcept {
 
 bool GameplayVisible() noexcept {
     if (!g_ready.load(std::memory_order_acquire)) return false;
-    if (!g_isLoadingScreen || !g_isCutscenePlaying || g_isLoadingScreen() || g_isCutscenePlaying()) return false;
     RequestPanelProbe();
     return g_gameplayVisible.load(std::memory_order_acquire);
 }
@@ -583,8 +572,6 @@ bool Admit(const PluginContext* ctx) noexcept {
     ok = ctx->CheckExpectedBytes(ReadAimRva, ReadAimExpected.data(), static_cast<uint32_t>(ReadAimExpected.size())) && ok;
     ok = ctx->CheckExpectedBytes(RendererRva, RendererExpected.data(), static_cast<uint32_t>(RendererExpected.size())) && ok;
     ok = ctx->CheckExpectedBytes(PickWitnessRva, PickWitnessExpected.data(), static_cast<uint32_t>(PickWitnessExpected.size())) && ok;
-    ok = ctx->CheckExpectedBytes(IsLoadingScreenRva, IsLoadingScreenExpected.data(), static_cast<uint32_t>(IsLoadingScreenExpected.size())) && ok;
-    ok = ctx->CheckExpectedBytes(CutscenePlayingRva, CutscenePlayingExpected.data(), static_cast<uint32_t>(CutscenePlayingExpected.size())) && ok;
     return ok;
 }
 
@@ -607,8 +594,6 @@ void Resolve() noexcept {
     g_readAim = At<ReadAimFn>(ReadAimRva);
     g_getRenderer = At<RendererFn>(RendererRva);
     g_pickWitness = At<PickWitnessFn>(PickWitnessRva);
-    g_isLoadingScreen = At<IsLoadingScreenFn>(IsLoadingScreenRva);
-    g_isCutscenePlaying = At<CutscenePlayingFn>(CutscenePlayingRva);
 }
 
 struct ScanResult {

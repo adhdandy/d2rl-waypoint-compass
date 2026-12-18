@@ -945,7 +945,7 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderGetPluginInfo() noexcept -> const PluginInfo* {
         .abiVersion = D2RL_PLUGIN_ABI_VERSION,
         .id = "waypoint-compass",
         .name = "Waypoint Compass",
-        .version = "0.6.6",
+        .version = "0.6.7",
         .author = "adhdandy",
         .description = "Compass pointing to the waypoint in the current zone.",
         .flags = PluginFlags::Client | PluginFlags::NativeHooks,
@@ -1014,7 +1014,7 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const PluginContext* context) noexce
         return true;
     }
     g_ready.store(true, std::memory_order_release);
-    context->LogInfo("Waypoint Compass 0.6.6 loaded; watching current zone waypoint.");
+    context->LogInfo("Waypoint Compass 0.6.7 loaded; watching current zone waypoint.");
     return true;
 }
 

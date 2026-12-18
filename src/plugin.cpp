@@ -121,10 +121,12 @@ const PluginContext* g_ctx{};
 const OverlayService* g_overlay{};
 const ThreadService* g_threads{};
 const LifecycleService* g_lifecycle{};
+const SharedEventService* g_events{};
 const WidgetService* g_widgets{};
 uint8_t* g_base{};
 Overlay::CallbackHandle g_frameHandle{};
 std::array<Lifecycle::ListenerHandle, 4> g_lifeHandles{};
+SharedEvents::ListenerHandle g_uiMessageHandle{};
 
 GetUnitRoomFn g_getUnitRoom{};
 GetServerUnitFn g_getServerUnit{};
@@ -144,6 +146,8 @@ std::atomic<bool> g_ready{};
 std::atomic<bool> g_inSession{};
 std::atomic<bool> g_gameplayVisible{};
 std::atomic<bool> g_forceHidden{};
+std::atomic<bool> g_moviePlaying{};
+std::atomic<uint64_t> g_movieStartedMs{};
 std::atomic<uint32_t> g_panelCodes{};
 std::atomic<bool> g_panelProbeQueued{};
 std::atomic<uint64_t> g_lastPanelProbeMs{};
@@ -417,7 +421,7 @@ constexpr PanelTarget PanelTargets[PanelCount] = {
     {"HUDPanelHD", -1},
     {"InGameMoviePlayerPanel", -1},
     {"MoviePlayerPanel", -1},
-    {"LoadPanel", -1},
+    {"LoadScreenPanel", -1},
     {"MoviePlayer", static_cast<int>(PanelMovie)},
     {"MoviePlayerWidget", static_cast<int>(PanelMovie)},
 };
@@ -468,6 +472,8 @@ const char* PanelStateText(uint8_t state) noexcept {
     return state == 2 ? "visible" : (state == 1 ? "hidden" : "missing");
 }
 
+bool MoviePlaying() noexcept;
+
 void __cdecl PollPanelGate(const PluginContext*, void*) noexcept {
     g_panelProbeQueued.store(false, std::memory_order_release);
     if (!g_ready.load(std::memory_order_acquire) || !g_widgets) return;
@@ -478,9 +484,10 @@ void __cdecl PollPanelGate(const PluginContext*, void*) noexcept {
     for (size_t i = 0; i < PanelCount; ++i) packed |= static_cast<uint32_t>(states[i]) << (i * 2);
     g_panelCodes.store(packed, std::memory_order_release);
     const bool forced = g_forceHidden.load(std::memory_order_acquire);
+    const bool moviePlaying = MoviePlaying();
     const bool hudVisible = states[PanelHud] == 2 || states[PanelHudHd] == 2;
-    const bool blockingPanelVisible = states[PanelLoad] == 2 || states[PanelMovieWidget] == 2;
-    const bool gameplay = hudVisible && !blockingPanelVisible && !forced;
+    const bool blockingPanelVisible = states[PanelLoad] == 2;
+    const bool gameplay = hudVisible && !blockingPanelVisible && !moviePlaying && !forced;
     g_gameplayVisible.store(gameplay, std::memory_order_release);
     if constexpr (DiagnosticLogging) {
         const bool session = g_inSession.load(std::memory_order_acquire);
@@ -492,12 +499,42 @@ void __cdecl PollPanelGate(const PluginContext*, void*) noexcept {
         g_panelLogStates = states;
         char message[640]{};
         std::snprintf(message, sizeof(message),
-            "Waypoint Compass: panel gate session=%d gameplay=%d forced=%d HUDPanel=%s HUDPanelHD=%s InGameMoviePlayerPanel=%s MoviePlayerPanel=%s LoadPanel=%s MoviePlayer=%s MoviePlayerWidget=%s",
-            session ? 1 : 0, gameplay ? 1 : 0, forced ? 1 : 0, PanelStateText(states[PanelHud]), PanelStateText(states[PanelHudHd]),
+            "Waypoint Compass: panel gate session=%d gameplay=%d movie=%d forced=%d HUDPanel=%s HUDPanelHD=%s InGameMoviePlayerPanel=%s MoviePlayerPanel=%s LoadScreenPanel=%s MoviePlayer=%s MoviePlayerWidget=%s",
+            session ? 1 : 0, gameplay ? 1 : 0, moviePlaying ? 1 : 0, forced ? 1 : 0, PanelStateText(states[PanelHud]), PanelStateText(states[PanelHudHd]),
             PanelStateText(states[PanelMovie]), PanelStateText(states[PanelMovieAlt]), PanelStateText(states[PanelLoad]),
             PanelStateText(states[PanelMoviePlayer]), PanelStateText(states[PanelMovieWidget]));
         if (g_ctx) g_ctx->LogInfo(message);
     }
+}
+
+constexpr uint64_t MovieGateTimeoutMs = 8ULL * 60ULL * 1000ULL;
+
+bool MoviePlaying() noexcept {
+    if (!g_moviePlaying.load(std::memory_order_acquire)) return false;
+    if (GetTickCount64() - g_movieStartedMs.load(std::memory_order_relaxed) < MovieGateTimeoutMs) return true;
+    g_moviePlaying.store(false, std::memory_order_release);
+    return false;
+}
+
+SharedEvents::UiMessageAction __cdecl OnUiMessage(const PluginContext*, const SharedEvents::UiMessageEvent* event, void*) noexcept {
+    if (!event || event->structSize < SharedEvents::UiMessageEventRequiredSize || !event->target || !event->command) {
+        return SharedEvents::UiMessageAction::Continue;
+    }
+    const std::string_view target(event->target);
+    const std::string_view command(event->command);
+    if (target == "MoviePlayerMessage" && command == "Play") {
+        g_movieStartedMs.store(GetTickCount64(), std::memory_order_relaxed);
+        g_moviePlaying.store(true, std::memory_order_release);
+        if constexpr (DiagnosticLogging) {
+            if (g_ctx) g_ctx->LogInfo("Waypoint Compass: movie gate start.");
+        }
+    } else if (target == "Cinematics" && command == "MovieComplete") {
+        g_moviePlaying.store(false, std::memory_order_release);
+        if constexpr (DiagnosticLogging) {
+            if (g_ctx) g_ctx->LogInfo("Waypoint Compass: movie gate end.");
+        }
+    }
+    return SharedEvents::UiMessageAction::Continue;
 }
 
 void RequestPanelProbe() noexcept {
@@ -513,6 +550,7 @@ void RequestPanelProbe() noexcept {
 
 bool GameplayVisible() noexcept {
     if (!g_ready.load(std::memory_order_acquire)) return false;
+    if (MoviePlaying()) return false;
     RequestPanelProbe();
     return g_gameplayVisible.load(std::memory_order_acquire);
 }
@@ -537,9 +575,9 @@ ConsoleCommandResult __cdecl OnCompassCommand(D2R::Game::Client*, const ConsoleC
         auto code = [codes](size_t index) noexcept { return static_cast<uint8_t>((codes >> (index * 2)) & 3u); };
         char message[640]{};
         std::snprintf(message, sizeof(message),
-            "Waypoint Compass: session=%d gameplay=%d forced=%d HUDPanel=%s HUDPanelHD=%s InGameMoviePlayerPanel=%s MoviePlayerPanel=%s LoadPanel=%s MoviePlayer=%s MoviePlayerWidget=%s",
+            "Waypoint Compass: session=%d gameplay=%d movie=%d forced=%d HUDPanel=%s HUDPanelHD=%s InGameMoviePlayerPanel=%s MoviePlayerPanel=%s LoadScreenPanel=%s MoviePlayer=%s MoviePlayerWidget=%s",
             g_inSession.load(std::memory_order_acquire) ? 1 : 0, g_gameplayVisible.load(std::memory_order_acquire) ? 1 : 0,
-            g_forceHidden.load(std::memory_order_acquire) ? 1 : 0, PanelStateText(code(PanelHud)), PanelStateText(code(PanelHudHd)),
+            MoviePlaying() ? 1 : 0, g_forceHidden.load(std::memory_order_acquire) ? 1 : 0, PanelStateText(code(PanelHud)), PanelStateText(code(PanelHudHd)),
             PanelStateText(code(PanelMovie)), PanelStateText(code(PanelMovieAlt)), PanelStateText(code(PanelLoad)),
             PanelStateText(code(PanelMoviePlayer)), PanelStateText(code(PanelMovieWidget)));
         if (plugin) plugin->WriteConsoleMessage(message, ConsoleMessageKind::Output);
@@ -760,10 +798,12 @@ void __cdecl OnSessionEvent(const PluginContext*, const Lifecycle::GameplayEvent
         ClearPublished();
         break;
     case Lifecycle::GameplayEventKind::GameJoined:
+        g_moviePlaying.store(false, std::memory_order_release);
         g_gameplayVisible.store(false, std::memory_order_release);
         ClearPublished();
         break;
     case Lifecycle::GameplayEventKind::GameLeft:
+        g_moviePlaying.store(false, std::memory_order_release);
         g_inSession.store(false, std::memory_order_release);
         g_gameplayVisible.store(false, std::memory_order_release);
         g_playerId.store(UINT32_MAX, std::memory_order_release);
@@ -901,12 +941,18 @@ void Stop() noexcept {
     g_inSession.store(false, std::memory_order_release);
     g_gameplayVisible.store(false, std::memory_order_release);
     g_forceHidden.store(false, std::memory_order_release);
+    g_moviePlaying.store(false, std::memory_order_release);
+    g_movieStartedMs.store(0, std::memory_order_relaxed);
     g_panelCodes.store(0, std::memory_order_release);
     CompassOverlay::Stop();
     if (g_ctx && g_overlay && g_frameHandle) {
         (void)g_overlay->unregisterFrameCallback(g_ctx, g_frameHandle);
     }
     g_frameHandle = 0;
+    if (g_ctx && g_events && g_uiMessageHandle != SharedEvents::InvalidHandle) {
+        (void)g_events->unregisterUiMessageListener(g_ctx, g_uiMessageHandle);
+    }
+    g_uiMessageHandle = {};
     if (g_ctx && g_lifecycle) {
         for (auto handle : g_lifeHandles) {
             if (handle) (void)g_lifecycle->unregisterGameplayEventListener(g_ctx, handle);
@@ -917,6 +963,7 @@ void Stop() noexcept {
     g_overlay = nullptr;
     g_threads = nullptr;
     g_lifecycle = nullptr;
+    g_events = nullptr;
     g_widgets = nullptr;
     g_base = nullptr;
     g_ctx = nullptr;
@@ -951,6 +998,9 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const PluginContext* context) noexce
         !HasThreadServiceField(g_threads, ThreadServiceRequiredSize) ||
         context->QueryService(&g_lifecycle) != ServiceQueryResult::Success ||
         !HasLifecycleServiceField(g_lifecycle, LifecycleServiceRequiredSize) ||
+        context->QueryService(&g_events) != ServiceQueryResult::Success ||
+        !HasSharedEventServiceField(g_events, SharedEventServiceRequiredSize) ||
+        !g_events->registerUiMessageListener || !g_events->unregisterUiMessageListener ||
         context->QueryService(&g_widgets) != ServiceQueryResult::Success ||
         !HasWidgetServiceField(g_widgets, WidgetServiceGetWidgetStateFieldEnd) ||
         !g_widgets->findPanel || !g_widgets->findWidget || !g_widgets->getWidgetState) {
@@ -974,6 +1024,13 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const PluginContext* context) noexce
             Stop();
             return true;
         }
+    }
+    const SharedEvents::UiMessageListener messageListener{sizeof(messageListener), 0, 0, 0, OnUiMessage, nullptr};
+    if (g_events->registerUiMessageListener(context, &messageListener, &g_uiMessageHandle) != SharedEvents::Result::Success ||
+        g_uiMessageHandle == SharedEvents::InvalidHandle) {
+        context->LogWarn("Waypoint Compass: failed to register UI message listener; plugin remains inert.");
+        Stop();
+        return true;
     }
     const Overlay::CallbackRegistration callback{sizeof(callback), 0, Overlay::Phase::AfterGameUi, 0, Frame, nullptr};
     if (g_overlay->registerFrameCallback(context, &callback, &g_frameHandle) != Overlay::Result::Success) {

@@ -479,8 +479,7 @@ void __cdecl PollPanelGate(const PluginContext*, void*) noexcept {
     g_panelCodes.store(packed, std::memory_order_release);
     const bool forced = g_forceHidden.load(std::memory_order_acquire);
     const bool hudVisible = states[PanelHud] == 2 || states[PanelHudHd] == 2;
-    const bool blockingPanelVisible = states[PanelLoad] == 2
-        || states[PanelMoviePlayer] == 2 || states[PanelMovieWidget] == 2;
+    const bool blockingPanelVisible = states[PanelLoad] == 2 || states[PanelMovieWidget] == 2;
     const bool gameplay = hudVisible && !blockingPanelVisible && !forced;
     g_gameplayVisible.store(gameplay, std::memory_order_release);
     if constexpr (DiagnosticLogging) {

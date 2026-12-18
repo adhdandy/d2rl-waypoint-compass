@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.29)
-project(waypoint-compass VERSION 0.6.8 LANGUAGES CXX RC)
+project(waypoint-compass VERSION 0.6.9 LANGUAGES CXX RC)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(D2RL_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/PluginSDK" CACHE PATH "D2RLoader Plugin SDK")

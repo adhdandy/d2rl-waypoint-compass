@@ -6,7 +6,8 @@ D2RLoader plugin for Diablo II: Resurrected that shows a compass pointing to the
 
 - Scans the current level and its waypoint objects to find the nearest waypoint to the player.
 - Points the compass icon toward that waypoint in screen space and updates as the player moves.
-- Dims the icon when the zone has no waypoint and hides it outside active gameplay, loading screens, cutscenes, or when the game is not in the foreground.
+- Draws through D2R's native HUD panel widgets instead of presenting a separate overlay window.
+- Dims the icon when the zone has no waypoint and hides it outside active gameplay, loading screens, or cutscenes.
 - Checks native byte guards before activating. If the running D2R build does not match, the plugin stays inert and logs a warning.
 
 ## Requirements
@@ -35,8 +36,10 @@ Restart D2RLoader after installing or replacing the DLL.
 
 D2RLoader creates the config file on first load:
 
-- Global scope: `<game>/d2rloader/config/waypoint-compass.toml`
-- Mod scope: `<game>/mods/<mod>/d2rloader/config/waypoint-compass.toml`
+- Global scope: `<game>/d2rloader/config/compass-hud.toml`
+- Mod scope: `<game>/mods/<mod>/d2rloader/config/compass-hud.toml`
+
+An existing `waypoint-compass.toml` is migrated to `compass-hud.toml` on first load.
 
 Default contents:
 

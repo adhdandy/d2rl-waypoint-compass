@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cfloat>
+#include <cwchar>
 #include <string_view>
 
 namespace {
@@ -347,14 +348,8 @@ bool ParseAnchor(std::string_view text, CompassOverlay::Anchor& out) noexcept {
     return true;
 }
 
-bool ReadCompassConfig(const PluginContext* context, CompassConfig& out) noexcept {
+bool ParseCompassConfig(std::string_view remaining, CompassConfig& out) noexcept {
     out = {};
-    char buffer[4096]{};
-    uint32_t required{};
-    if (!context->ReadConfig(buffer, sizeof(buffer), &required) || required > sizeof(buffer)) return false;
-    const size_t length = strnlen_s(buffer, sizeof(buffer));
-    if (length >= sizeof(buffer)) return false;
-    std::string_view remaining(buffer, length);
     bool inSection = false;
     bool seenAnchor = false;
     bool seenOffsetX = false;
@@ -402,6 +397,58 @@ bool ReadCompassConfig(const PluginContext* context, CompassConfig& out) noexcep
         }
     }
     return valid;
+}
+
+bool ReadLegacyConfigText(const PluginContext* context, char* buffer, size_t capacity) noexcept {
+    if (!context || !context->pluginConfigPath || !context->pluginConfigPath[0]) return false;
+    wchar_t path[1024]{};
+    if (wcsncpy_s(path, _countof(path), context->pluginConfigPath, _TRUNCATE) != 0) return false;
+    wchar_t* separator = nullptr;
+    for (wchar_t* cursor = path; *cursor; ++cursor) {
+        if (*cursor == L'\\' || *cursor == L'/') separator = cursor;
+    }
+    if (!separator) return false;
+    separator[1] = L'\0';
+    if (wcscat_s(path, L"waypoint-compass.toml") != 0) return false;
+    const HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(file, &size) && size.QuadPart > 0
+        && static_cast<uint64_t>(size.QuadPart) + 1 < capacity;
+    DWORD read{};
+    if (ok) {
+        ok = ReadFile(file, buffer, static_cast<DWORD>(size.QuadPart), &read, nullptr) == TRUE
+            && read == static_cast<DWORD>(size.QuadPart);
+    }
+    CloseHandle(file);
+    if (!ok) return false;
+    buffer[read] = '\0';
+    return true;
+}
+
+bool ReadCompassConfig(const PluginContext* context, CompassConfig& out) noexcept {
+    char buffer[4096]{};
+    uint32_t required{};
+    if (!context->ReadConfig(buffer, sizeof(buffer), &required) || required > sizeof(buffer)) return false;
+    const size_t length = strnlen_s(buffer, sizeof(buffer));
+    if (length >= sizeof(buffer)) return false;
+    const std::string_view current(buffer, length);
+    constexpr std::string_view defaultConfig(DefaultConfig, sizeof(DefaultConfig) - 1);
+    if (current == defaultConfig) {
+        char legacy[4096]{};
+        if (ReadLegacyConfigText(context, legacy, sizeof(legacy))) {
+            CompassConfig migrated{};
+            if (ParseCompassConfig(legacy, migrated)) {
+                out = migrated;
+                if (context->WriteConfig(legacy)) {
+                    context->LogInfo("Waypoint Compass: migrated waypoint-compass.toml to compass-hud.toml.");
+                }
+                return true;
+            }
+        }
+    }
+    return ParseCompassConfig(current, out);
 }
 
 struct PanelTarget {
@@ -974,9 +1021,9 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderGetPluginInfo() noexcept -> const PluginInfo* {
     static constexpr PluginInfo info{
         .infoSize = PluginInfoSize,
         .abiVersion = D2RL_PLUGIN_ABI_VERSION,
-        .id = "waypoint-compass",
+        .id = "compass-hud",
         .name = "Waypoint Compass",
-        .version = "0.6.8",
+        .version = "0.6.9",
         .author = "adhdandy",
         .description = "Compass pointing to the waypoint in the current zone.",
         .flags = PluginFlags::Client | PluginFlags::NativeHooks,
@@ -1043,19 +1090,19 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const PluginContext* context) noexce
     const bool configRead = ReadCompassConfig(context, config);
     if (!configRead) {
         context->LogWarn(configEnsured
-            ? "Waypoint Compass: invalid waypoint-compass.toml entry; defaults used for invalid values."
-            : "Waypoint Compass: could not read waypoint-compass.toml; default position used.");
+            ? "Waypoint Compass: invalid compass-hud.toml entry; defaults used for invalid values."
+            : "Waypoint Compass: could not read compass-hud.toml; default position used.");
     }
     HMODULE self{};
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             reinterpret_cast<LPCWSTR>(&D2RLoaderGetPluginInfo), &self) ||
-        !CompassOverlay::Start(self, config.anchor, config.offsetX, config.offsetY, &GameplayVisible)) {
-        context->LogWarn("Waypoint Compass: overlay window unavailable; plugin remains inert.");
+        !CompassOverlay::Start(context, self, config.anchor, config.offsetX, config.offsetY)) {
+        context->LogWarn("Waypoint Compass: native compass panel unavailable; plugin remains inert.");
         Stop();
         return true;
     }
     g_ready.store(true, std::memory_order_release);
-    context->LogInfo("Waypoint Compass 0.6.8 loaded; watching current zone waypoint.");
+    context->LogInfo("Waypoint Compass 0.6.9 loaded; watching current zone waypoint.");
     return true;
 }
 

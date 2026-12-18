@@ -422,7 +422,7 @@ constexpr PanelTarget PanelTargets[PanelCount] = {
     {"MoviePlayerWidget", static_cast<int>(PanelMovie)},
 };
 constexpr uint64_t PanelProbeIntervalMs = 40;
-constexpr bool DiagnosticLogging = false;
+constexpr bool DiagnosticLogging = true;
 
 struct PanelObservation {
     Widgets::WidgetHandle handle{};

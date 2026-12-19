@@ -307,11 +307,13 @@ constexpr char DefaultConfig[] = R"toml(# Waypoint Compass position in the game 
 # enabled: false disables the plugin without uninstalling it.
 # anchor: "top_left", "top_right", "bottom_left" or "bottom_right".
 # offset_x / offset_y: pixels inward from anchored edges (minimum 8). Restart D2R after editing.
+# scale: compass size multiplier, clamped between 0.5 and 2.0.
 [waypoint-compass]
 enabled = true
 anchor = "bottom_right"
 offset_x = 9
 offset_y = 9
+scale = 1.0
 )toml";
 
 constexpr int DefaultOffset = 9;
@@ -321,6 +323,7 @@ struct CompassConfig {
     CompassOverlay::Anchor anchor{CompassOverlay::Anchor::BottomRight};
     int offsetX{DefaultOffset};
     int offsetY{DefaultOffset};
+    double scale{1.0};
 };
 
 std::string_view Trim(std::string_view text) noexcept {
@@ -335,6 +338,16 @@ bool ParseConfigInt(std::string_view text, int& out) noexcept {
     int value{};
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
     if (error != std::errc{} || end != text.data() + text.size()) return false;
+    out = value;
+    return true;
+}
+
+bool ParseConfigDouble(std::string_view text, double& out) noexcept {
+    text = Trim(text);
+    if (text.empty()) return false;
+    double value{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(value)) return false;
     out = value;
     return true;
 }
@@ -371,6 +384,7 @@ bool ParseCompassConfig(std::string_view remaining, CompassConfig& out) noexcept
     bool seenAnchor = false;
     bool seenOffsetX = false;
     bool seenOffsetY = false;
+    bool seenScale = false;
     bool valid = true;
     while (!remaining.empty()) {
         const size_t lineEnd = remaining.find('\n');
@@ -417,6 +431,13 @@ bool ParseCompassConfig(std::string_view remaining, CompassConfig& out) noexcept
             else {
                 seenOffsetY = true;
                 out.offsetY = parsed;
+            }
+        } else if (key == "scale") {
+            double parsed{};
+            if (seenScale || !ParseConfigDouble(value, parsed)) valid = false;
+            else {
+                seenScale = true;
+                out.scale = std::clamp(parsed, 0.5, 2.0);
             }
         }
     }
@@ -1018,7 +1039,7 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderGetPluginInfo() noexcept -> const PluginInfo* {
         .abiVersion = D2RL_PLUGIN_ABI_VERSION,
         .id = "compass-hud",
         .name = "Waypoint Compass",
-        .version = "0.6.10",
+        .version = "0.6.12",
         .author = "adhdandy",
         .description = "Compass pointing to the waypoint in the current zone.",
         .flags = PluginFlags::Client | PluginFlags::NativeHooks,
@@ -1037,7 +1058,7 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const PluginContext* context) noexce
             : "Waypoint Compass: could not read compass-hud.toml; default position used.");
     }
     if (!config.enabled) {
-        context->LogInfo("Waypoint Compass 0.6.10 loaded disabled by config.");
+        context->LogInfo("Waypoint Compass 0.6.12 loaded disabled by config.");
         return true;
     }
     g_ctx = context;
@@ -1095,13 +1116,13 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const PluginContext* context) noexce
     HMODULE self{};
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             reinterpret_cast<LPCWSTR>(&D2RLoaderGetPluginInfo), &self) ||
-        !CompassOverlay::Start(context, self, config.anchor, config.offsetX, config.offsetY)) {
+        !CompassOverlay::Start(context, self, config.anchor, config.offsetX, config.offsetY, config.scale)) {
         context->LogWarn("Waypoint Compass: native compass panel unavailable; plugin remains inert.");
         Stop();
         return true;
     }
     g_ready.store(true, std::memory_order_release);
-    context->LogInfo("Waypoint Compass 0.6.10 loaded; watching current zone waypoint.");
+    context->LogInfo("Waypoint Compass 0.6.12 loaded; watching current zone waypoint.");
     return true;
 }
 

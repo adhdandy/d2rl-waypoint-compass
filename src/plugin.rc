@@ -4,8 +4,8 @@
 D2RL_PLUGIN_MANIFEST_RESOURCE_ID RCDATA { D2RL_PLUGIN_RESOURCE_DWORD(D2RL_PLUGIN_ABI_VERSION) }
 3001 RCDATA "compass.png"
 1 VERSIONINFO
-FILEVERSION 0,6,11,0
-PRODUCTVERSION 0,6,11,0
+FILEVERSION 0,6,12,0
+PRODUCTVERSION 0,6,12,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_DLL
 BEGIN
@@ -15,11 +15,11 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "adhdandy\0"
    VALUE "FileDescription", "Compass pointing to the waypoint in the current zone.\0"
-   VALUE "FileVersion", "0.6.11\0"
+   VALUE "FileVersion", "0.6.12\0"
    VALUE "InternalName", "waypoint-compass\0"
    VALUE "OriginalFilename", "Waypoint Compass.dll\0"
    VALUE "ProductName", "Waypoint Compass\0"
-   VALUE "ProductVersion", "0.6.11\0"
+   VALUE "ProductVersion", "0.6.12\0"
   END
  END
  BLOCK "VarFileInfo"

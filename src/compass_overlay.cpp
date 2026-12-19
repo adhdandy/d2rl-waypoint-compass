@@ -26,9 +26,9 @@ constexpr char PinnedSpriteResourcePath[] = "data/hd/global/ui/d2rloader/compass
 constexpr char PinnedLowendSpriteResourcePath[] = "data/hd/global/ui/d2rloader/compass-hud/compass-pinned.lowend.sprite";
 constexpr float SourceWidth = 640.0f;
 constexpr float SourceHeight = 640.0f;
-constexpr float SourceCenterX = 326.23f;
-constexpr float SourceCenterY = 360.84f;
-constexpr float SourceMaxRadius = 358.9f;
+constexpr float SourceCenterX = 320.0f;
+constexpr float SourceCenterY = 363.75f;
+constexpr float SourceMaxRadius = 362.5f;
 constexpr float PinnedAlpha = 0.32f;
 constexpr int MinSafetyMargin = 8;
 constexpr int AngleSteps = 180;
@@ -36,7 +36,7 @@ constexpr float AngleStepDegrees = 360.0f / static_cast<float>(AngleSteps);
 constexpr int PinnedIndex = AngleSteps;
 constexpr size_t SpriteCount = AngleSteps + 1;
 constexpr int DesignHeight = 1801;
-constexpr int CompassBox = 176;
+constexpr int CompassBox = 194;
 constexpr double NativePanelScale = 1.6;
 
 struct SharedState {
@@ -51,6 +51,7 @@ struct SharedState {
 Anchor g_anchor{Anchor::BottomRight};
 int g_offsetX{9};
 int g_offsetY{9};
+double g_scale{1.0};
 HMODULE g_module{};
 const PluginContext* g_ctx{};
 const ResourceService* g_resources{};
@@ -92,6 +93,12 @@ int ScaleLayoutX(int value) noexcept {
 int ScaleLayoutY(int value) noexcept {
     return static_cast<int>(std::lround(
         static_cast<double>(value) * (1440.0 / 1801.0) * NativePanelScale));
+}
+
+int CompassBoxPixels(int clientWidth, int clientHeight) noexcept {
+    const int base = std::clamp(static_cast<int>(std::lround(
+        std::min(clientWidth, clientHeight) * 0.1089)), 79, 198);
+    return static_cast<int>(std::lround(static_cast<double>(base) * g_scale));
 }
 
 struct ViewportSearch {
@@ -198,7 +205,7 @@ void RenderUpright(Gdiplus::Bitmap* image, Gdiplus::Bitmap* target) noexcept {
     graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
     graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
     graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
-    const float half = static_cast<float>(g_spriteSize) * 0.5f;
+    const float half = static_cast<float>(target->GetWidth()) * 0.5f;
     const float scale = (half - 1.0f) / SourceMaxRadius;
     graphics.TranslateTransform(half, half);
     const Gdiplus::RectF destination(-SourceCenterX * scale, -SourceCenterY * scale, SourceWidth * scale, SourceHeight * scale);
@@ -208,7 +215,7 @@ void RenderUpright(Gdiplus::Bitmap* image, Gdiplus::Bitmap* target) noexcept {
 
 bool BuildSprite(Gdiplus::Bitmap* upright, float angleDegrees, float alpha, std::vector<uint8_t>& bytes) noexcept {
     try {
-        const int spriteSize = g_spriteSize;
+        const int spriteSize = static_cast<int>(upright->GetWidth());
         Gdiplus::Bitmap target(spriteSize, spriteSize, PixelFormat32bppARGB);
         if (target.GetLastStatus() != Gdiplus::Ok) return false;
         Gdiplus::Graphics graphics(&target);
@@ -381,7 +388,7 @@ bool CorrectLayout(const SharedState& state) noexcept {
     }
     const int clientWidth = static_cast<int>(std::lround(state.width));
     const int clientHeight = static_cast<int>(std::lround(state.height));
-    const int boxPixels = std::clamp(static_cast<int>(std::lround(std::min(clientWidth, clientHeight) * 0.099)), 72, 180);
+    const int boxPixels = CompassBoxPixels(clientWidth, clientHeight);
     const int maxX = std::max(0, clientWidth - boxPixels);
     const int maxY = std::max(0, clientHeight - boxPixels);
     const int offsetX = std::clamp(g_offsetX, MinSafetyMargin, std::max(MinSafetyMargin, maxX - MinSafetyMargin));
@@ -504,7 +511,7 @@ void RequestSync() noexcept {
 }
 } // namespace
 
-bool Start(const PluginContext* context, HMODULE module, Anchor anchor, int offsetX, int offsetY) noexcept {
+bool Start(const PluginContext* context, HMODULE module, Anchor anchor, int offsetX, int offsetY, double scale) noexcept {
     if (g_started.load(std::memory_order_acquire)) return true;
     if (!context || !module) return false;
     g_ctx = context;
@@ -512,6 +519,7 @@ bool Start(const PluginContext* context, HMODULE module, Anchor anchor, int offs
     g_anchor = anchor;
     g_offsetX = offsetX;
     g_offsetY = offsetY;
+    g_scale = std::clamp(scale, 0.5, 2.0);
     if (context->QueryService(&g_resources) != ServiceQueryResult::Success
             || !HasResourceServiceField(g_resources, ResourceServiceRequiredSize)
             || !g_resources->registerResource || !g_resources->unregisterResource
@@ -532,13 +540,12 @@ bool Start(const PluginContext* context, HMODULE module, Anchor anchor, int offs
         && g_widgets->getWidgetRect && g_widgets->setWidgetRect && g_widgets->getWidgetScreenRect;
     DetectViewport(g_clientWidth, g_clientHeight);
     g_aspect = std::clamp(static_cast<double>(g_clientWidth) / static_cast<double>(g_clientHeight), 1.0, 4.0);
-    const double minDimension = static_cast<double>(std::min(g_clientWidth, g_clientHeight));
-    const int boxPixels = std::clamp(static_cast<int>(std::lround(minDimension * 0.099)), 72, 180);
+    const int boxPixels = CompassBoxPixels(g_clientWidth, g_clientHeight);
     g_boxDesign = std::clamp(static_cast<int>(std::lround(static_cast<double>(boxPixels) * DesignHeight / g_clientHeight)), 48, 400);
     g_spriteSize = ScaleLayoutX(g_boxDesign);
     if (g_spriteSize < 16 || g_spriteSize > 512) {
-        g_boxDesign = CompassBox;
-        g_spriteSize = 225;
+        g_boxDesign = static_cast<int>(std::lround(static_cast<double>(CompassBox) * g_scale));
+        g_spriteSize = std::clamp(static_cast<int>(std::lround(248.0 * g_scale)), 16, 512);
     }
     Gdiplus::GdiplusStartupInput input{};
     if (Gdiplus::GdiplusStartup(&g_gdiplusToken, &input, nullptr) != Gdiplus::Ok) {
@@ -552,27 +559,35 @@ bool Start(const PluginContext* context, HMODULE module, Anchor anchor, int offs
         Stop();
         return false;
     }
+    const int lowendSpriteSize = std::max(16, g_spriteSize / 2);
     Gdiplus::Bitmap* upright{};
+    Gdiplus::Bitmap* uprightLowend{};
     try {
         upright = new Gdiplus::Bitmap(g_spriteSize, g_spriteSize, PixelFormat32bppARGB);
+        uprightLowend = new Gdiplus::Bitmap(lowendSpriteSize, lowendSpriteSize, PixelFormat32bppARGB);
     } catch (...) {
-        upright = nullptr;
+        uprightLowend = nullptr;
     }
-    if (!upright || upright->GetLastStatus() != Gdiplus::Ok) {
+    if (!upright || !uprightLowend || upright->GetLastStatus() != Gdiplus::Ok || uprightLowend->GetLastStatus() != Gdiplus::Ok) {
         delete upright;
+        delete uprightLowend;
         delete image;
         stream->Release();
         Stop();
         return false;
     }
     RenderUpright(image, upright);
+    RenderUpright(image, uprightLowend);
     delete image;
     stream->Release();
     const float angleStep = AngleStepDegrees;
     std::vector<uint8_t> bytes;
+    std::vector<uint8_t> lowendBytes;
     bool ok = true;
     for (int step = 0; step < AngleSteps && ok; ++step) {
-        if (!BuildSprite(upright, static_cast<float>(step) * angleStep, 1.0f, bytes)) {
+        const float angle = static_cast<float>(step) * angleStep;
+        if (!BuildSprite(upright, angle, 1.0f, bytes)
+                || !BuildSprite(uprightLowend, angle, 1.0f, lowendBytes)) {
             ok = false;
             break;
         }
@@ -581,15 +596,17 @@ bool Start(const PluginContext* context, HMODULE module, Anchor anchor, int offs
         std::snprintf(path, sizeof(path), "data/hd/global/ui/d2rloader/compass-hud/compass-%03d.sprite", step);
         std::snprintf(lowendPath, sizeof(lowendPath), "data/hd/global/ui/d2rloader/compass-hud/compass-%03d.lowend.sprite", step);
         ok = RegisterResource(path, bytes.data(), bytes.size(), g_spriteHandles[step])
-            && RegisterResource(lowendPath, bytes.data(), bytes.size(), g_lowendSpriteHandles[step]);
+            && RegisterResource(lowendPath, lowendBytes.data(), lowendBytes.size(), g_lowendSpriteHandles[step]);
     }
-    if (ok && BuildSprite(upright, 0.0f, PinnedAlpha, bytes)) {
+    if (ok && BuildSprite(upright, 0.0f, PinnedAlpha, bytes)
+            && BuildSprite(uprightLowend, 0.0f, PinnedAlpha, lowendBytes)) {
         ok = RegisterResource(PinnedSpriteResourcePath, bytes.data(), bytes.size(), g_spriteHandles[PinnedIndex])
-            && RegisterResource(PinnedLowendSpriteResourcePath, bytes.data(), bytes.size(), g_lowendSpriteHandles[PinnedIndex]);
+            && RegisterResource(PinnedLowendSpriteResourcePath, lowendBytes.data(), lowendBytes.size(), g_lowendSpriteHandles[PinnedIndex]);
     } else {
         ok = false;
     }
     delete upright;
+    delete uprightLowend;
     std::string layout;
     if (ok) {
         layout = BuildLayout(anchor, offsetX, offsetY);

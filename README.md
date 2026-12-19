@@ -49,11 +49,13 @@ enabled = true
 anchor = "bottom_right"
 offset_x = 9
 offset_y = 9
+scale = 1.0
 ```
 
 - `enabled`: set to `false` to disable the plugin without uninstalling it.
 - `anchor`: `top_left`, `top_right`, `bottom_left`, or `bottom_right`.
 - `offset_x` and `offset_y`: pixels inward from the anchored edges, clamped to a minimum of 8 pixels.
+- `scale`: compass size multiplier, clamped between 0.5 and 2.0.
 - Restart D2R after editing the file.
 
 ## Build

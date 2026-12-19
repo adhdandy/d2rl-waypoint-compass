@@ -39,17 +39,19 @@ D2RLoader creates the config file on first load:
 - Global scope: `<game>/d2rloader/config/compass-hud.toml`
 - Mod scope: `<game>/mods/<mod>/d2rloader/config/compass-hud.toml`
 
-An existing `waypoint-compass.toml` is migrated to `compass-hud.toml` on first load.
+An old `waypoint-compass.toml` is deleted on load.
 
 Default contents:
 
 ```toml
 [waypoint-compass]
+enabled = true
 anchor = "bottom_right"
 offset_x = 9
 offset_y = 9
 ```
 
+- `enabled`: set to `false` to disable the plugin without uninstalling it.
 - `anchor`: `top_left`, `top_right`, `bottom_left`, or `bottom_right`.
 - `offset_x` and `offset_y`: pixels inward from the anchored edges, clamped to a minimum of 8 pixels.
 - Restart D2R after editing the file.
